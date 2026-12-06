@@ -3638,6 +3638,914 @@ while True:
 
 ## 07. Make Your AI Assistant Use Tools | Tool Calling (52:19)
 
+## Overview
+
+This is one of the **most important videos** in the playlist. It teaches you how to give your AI assistant the ability to call external tools/functions — like getting the current time, checking weather, or hitting any API. This is the foundation for building real AI agents.
+
+**Key insight:** The LLM does **not** run functions. It only **says which function** your code should run, with what arguments.
+
+---
+
+## Chapter 2: Recap of Video 6
+
+### Assistant State After Video 6
+
+```python
+import os
+from openai import OpenAI
+from dotenv import load_dotenv
+
+load_dotenv()
+
+client = OpenAI(base_url=os.getenv("BASE_URL"), api_key=os.getenv("API_KEY"))
+
+messages = []
+messages.append({
+    "role": "system",
+    "content": "Act like a very humble agent and respond always under 20 words."
+})
+
+while True:
+    user_input = input("You: ")
+    if user_input.lower() in ["exit", "quit", "bye"]:
+        break
+    
+    messages.append({"role": "user", "content": user_input})
+    response = client.chat.completions.create(
+        model=os.getenv("MODEL"),
+        messages=messages
+    )
+    assistant_reply = response.choices[0].message.content
+    messages.append({"role": "assistant", "content": assistant_reply})
+    print(f"Assistant: {assistant_reply}")
+```
+
+**What we have:**
+- ✅ Chat loop
+- ✅ Memory (full history)
+- ✅ System prompt (behavior control)
+- ❌ **No external capabilities**
+
+---
+
+## Chapter 3: The Problem — No External Access
+
+### Demo: Assistant Fails on Real-Time Questions
+
+**Question 1: Time**
+```
+You: Hey, can you tell me what time is it now?
+Assistant: I cannot tell the time right now. I am just an AI.
+```
+
+**Question 2: Weather**
+```
+You: Hey, can you tell me what is the weather right now in Seattle city?
+Assistant: I cannot check live weather. My data isn't real-time.
+```
+
+### Why Does It Fail?
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                                                              │
+│  The LLM has ONE job: predict the next token                │
+│                                                              │
+│  Input: "What time is it?"                                   │
+│  ┌──────────────────────────────────────────────────────┐   │
+│  │  LLM's training data → cannot know live time          │   │
+│  │  LLM cannot call a clock                              │   │
+│  │  LLM cannot call a weather API                        │   │
+│  │  → Only option: "I don't know"                        │   │
+│  └──────────────────────────────────────────────────────┘   │
+│                                                              │
+│  ⚠️  The LLM has NO capability to run code or hit APIs      │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### What ChatGPT/Claude/Gemini Do Differently
+
+They **don't** give the LLM the ability to run tools either. Instead, they:
+1. Send the LLM a list of available tools
+2. The LLM picks a tool and asks the backend to run it
+3. The backend runs the tool
+4. The result is sent back to the LLM
+5. The LLM formats the final response
+
+**This is exactly what we'll build.**
+
+---
+
+## Chapter 4: What is Tool Calling (Function Calling)?
+
+### The Official Definition
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                                                              │
+│  Tool Calling (a.k.a. Function Calling):                    │
+│                                                              │
+│  "A feature of LLM APIs where we DESCRIBE the functions     │
+│   (tools) to the model. In response, the model — instead    │
+│   of answering directly — can reply with a REQUEST to       │
+│   call one of those functions with SPECIFIC ARGUMENTS."     │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### Key Statement (Memorize This)
+
+> **"The LLM does NOT run the function. It only SAYS which function it wants the code to run."**
+
+This is the #1 confusion point people have. The LLM is not executing anything — it's just asking your Python code to execute.
+
+---
+
+## Chapter 5: The Complete Tool Calling Flow
+
+### Flow Diagram
+
+```
+┌────────────────────────────────────────────────────────────────────┐
+│                     TOOL CALLING FLOW                               │
+│                                                                     │
+│  ┌────────┐                                                        │
+│  │  User  │  "What is the current time in Tokyo?"                  │
+│  └───┬────┘                                                        │
+│      │                                                              │
+│      ▼                                                              │
+│  ┌─────────────────────────────────────────────────────────────┐   │
+│  │  YOUR PYTHON CODE (the agent)                               │   │
+│  │                                                              │   │
+│  │  Step 1: Send messages + tools to LLM                       │   │
+│  │  ┌─────────────────────────────────────────────────────┐   │   │
+│  │  │ messages: [user: "What is the time in Tokyo?"]      │   │   │
+│  │  │ tools: [{name: get_current_time, ...}]              │   │   │
+│  │  └─────────────────────────────────────────────────────┘   │   │
+│  └─────────────────────────┬───────────────────────────────────┘   │
+│                            │                                        │
+│                            │ API CALL #1                            │
+│                            ▼                                        │
+│  ┌─────────────────────────────────────────────────────────────┐   │
+│  │  LLM (Ollama / qwen3:4b)                                    │   │
+│  │                                                              │   │
+│  │  Reads user question + tool list                            │   │
+│  │  Reasoning: "User asked for time. I have a time tool."      │   │
+│  │  → Decides: call get_current_time()                         │   │
+│  │                                                              │   │
+│  │  Response: {                                                 │   │
+│  │    "role": "assistant",                                      │   │
+│  │    "content": null,                                          │   │
+│  │    "tool_calls": [{                                          │   │
+│  │      "id": "call_abc123",                                    │   │
+│  │      "function": {                                           │   │
+│  │        "name": "get_current_time",                           │   │
+│  │        "arguments": "{}"                                     │   │
+│  │      }                                                       │   │
+│  │    }],                                                       │   │
+│  │    "finish_reason": "tool_calls"                             │   │
+│  │  }                                                           │   │
+│  │  ⚠️  LLM DID NOT RUN THE FUNCTION. Just requested it.       │   │
+│  └─────────────────────────┬───────────────────────────────────┘   │
+│                            │                                        │
+│                            │ Return tool call request              │
+│                            ▼                                        │
+│  ┌─────────────────────────────────────────────────────────────┐   │
+│  │  YOUR PYTHON CODE                                           │   │
+│  │                                                              │   │
+│  │  Step 2: Actually run the function                          │   │
+│  │  → Call get_current_time() locally                          │   │
+│  │  → Result: "2025-01-15 20:30:45"                            │   │
+│  │                                                              │   │
+│  │  Step 3: Append tool result to messages                     │   │
+│  │  {                                                           │   │
+│  │    "role": "tool",                                           │   │
+│  │    "tool_call_id": "call_abc123",                            │   │
+│  │    "content": "2025-01-15 20:30:45"                          │   │
+│  │  }                                                           │   │
+│  └─────────────────────────┬───────────────────────────────────┘   │
+│                            │                                        │
+│                            │ API CALL #2 (with tool result)         │
+│                            ▼                                        │
+│  ┌─────────────────────────────────────────────────────────────┐   │
+│  │  LLM (Ollama / qwen3:4b)                                    │   │
+│  │                                                              │   │
+│  │  Reads tool result: "2025-01-15 20:30:45"                   │   │
+│  │  Formats final response                                     │   │
+│  │                                                              │   │
+│  │  Response: {                                                 │   │
+│  │    "role": "assistant",                                      │   │
+│  │    "content": "The current time in Tokyo is 8:30 PM."       │   │
+│  │  }                                                           │   │
+│  └─────────────────────────┬───────────────────────────────────┘   │
+│                            │                                        │
+│                            ▼                                        │
+│  ┌────────┐                                                        │
+│  │  User  │  "The current time in Tokyo is 8:30 PM."              │
+│  └────────┘                                                        │
+│                                                                     │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+### Critical Observations
+
+| # | Fact |
+|---|------|
+| 1 | **TWO API calls** are made for ONE user query |
+| 2 | **First call** — sends messages + tools → LLM responds with tool request |
+| 3 | **Second call** — sends tool result → LLM formats final answer |
+| 4 | **The LLM never runs code** — your Python code does |
+| 5 | **New role introduced**: `tool` — indicates a tool result |
+
+---
+
+## Chapter 6: Defining a Tool (Code)
+
+### File: `tools.py`
+
+```python
+# ============================================================
+# File: tools.py
+# Purpose: Define all tools (functions) the agent can use
+# ============================================================
+
+from datetime import datetime
+
+
+def get_current_time():
+    """Return the current date and time as a formatted string."""
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+```
+
+### Key Notes
+
+- A "tool" is just a **normal Python function/method**
+- The `strftime` format makes the output human-readable
+- You can have as many tools as you want
+- Each tool should have a **clear docstring** (helps when writing the schema)
+
+---
+
+## Chapter 7: The Tool Schema (OpenAI Format)
+
+### The Schema Structure
+
+OpenAI / Ollama expects tools in a specific JSON-like structure:
+
+```python
+tools = [
+    {
+        "type": "function",              # Always "function"
+        "function": {
+            "name": "get_current_time",  # Must match Python function name
+            "description": "Returns the current date and time as a formatted string.",
+            "parameters": {
+                "type": "object",
+                "properties": {},         # Empty if no arguments
+                "required": []
+            }
+        }
+    }
+]
+```
+
+### Full Schema with Parameters (Example)
+
+If your function took a `city` parameter:
+
+```python
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get current weather for a specific city. "
+                           "Use this when the user asks about weather.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {
+                        "type": "string",
+                        "description": "The city name, e.g., 'Tokyo', 'Seattle'"
+                    },
+                    "unit": {
+                        "type": "string",
+                        "enum": ["celsius", "fahrenheit"],
+                        "description": "Temperature unit"
+                    }
+                },
+                "required": ["city"]
+            }
+        }
+    }
+]
+```
+
+### Schema Anatomy Diagram
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    TOOL SCHEMA ANATOMY                        │
+│                                                               │
+│  {                                                            │
+│    "type": "function",           ◄── Always "function"       │
+│    "function": {                                              │
+│      "name": "get_weather",      ◄── Must match py function  │
+│      "description": "...",       ◄── LLM reads this to decide│
+│                                       when to call it         │
+│      "parameters": {                                          │
+│        "type": "object",          ◄── Always "object"        │
+│        "properties": {                                        │
+│          "city": {                                            │
+│            "type": "string",      ◄── Data type              │
+│            "description": "..."   ◄── What it represents     │
+│          },                                                   │
+│          "unit": {                                            │
+│            "type": "string",                                  │
+│            "enum": ["celsius", "fahrenheit"]  ◄── Restricts  │
+│          }                                                    │
+│        },                                                     │
+│        "required": ["city"]       ◄── Mandatory args         │
+│      }                                                        │
+│    }                                                          │
+│  }                                                            │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Supported Parameter Types
+
+| Type | Python equivalent | Example |
+|------|-------------------|---------|
+| `string` | `str` | `"Tokyo"` |
+| `integer` | `int` | `42` |
+| `number` | `float` | `3.14` |
+| `boolean` | `bool` | `True` |
+| `array` | `list` | `["a", "b"]` |
+| `object` | `dict` | `{"key": "value"}` |
+
+**Array of strings example:**
+```python
+"tags": {
+    "type": "array",
+    "items": {"type": "string"},
+    "description": "List of tags"
+}
+```
+
+### Description = The Secret Sauce
+
+The `description` field is **extremely important**. The LLM uses it to decide:
+- **Whether** to call the tool at all
+- **Which** tool to call (if multiple)
+- **What** arguments to pass
+
+**Rule:** Write descriptions like the LLM is a new hire. Be explicit.
+
+---
+
+## Chapter 8: Updating the Assistant Code
+
+### Complete Updated Code
+
+```python
+# ============================================================
+# File: assistant.py
+# Purpose: AI assistant with tool calling capability
+# ============================================================
+
+import os
+import json
+from openai import OpenAI
+from dotenv import load_dotenv
+
+from tools import tools, function_name_to_function   # Import from tools.py
+
+load_dotenv()
+
+client = OpenAI(base_url=os.getenv("BASE_URL"), api_key=os.getenv("API_KEY"))
+
+messages = []
+messages.append({
+    "role": "system",
+    "content": "Act like a very humble agent and respond always under 20 words."
+})
+
+while True:
+    user_input = input("You: ")
+    if user_input.lower() in ["exit", "quit", "bye"]:
+        break
+    
+    messages.append({"role": "user", "content": user_input})
+    
+    # ═══════════════════════════════════════════════════════
+    # API CALL #1: Send messages + tools
+    # ═══════════════════════════════════════════════════════
+    response = client.chat.completions.create(
+        model=os.getenv("MODEL"),
+        messages=messages,
+        tools=tools                          # ← NEW: Send tool schemas
+    )
+    
+    message = response.choices[0].message
+    
+    # ═══════════════════════════════════════════════════════
+    # Check if LLM wants to call a tool
+    # ═══════════════════════════════════════════════════════
+    if message.tool_calls is None:
+        # No tool needed — normal response
+        messages.append({
+            "role": "assistant",
+            "content": message.content
+        })
+        print(f"Assistant: {message.content}")
+    else:
+        # LLM wants to call tools
+        # First, add the assistant's tool-call request to history
+        messages.append(message)
+        
+        # Execute each requested tool
+        for tool_call in message.tool_calls:
+            function_name = tool_call.function.name
+            
+            # Arguments come as a JSON STRING — parse to dict
+            arguments_str = tool_call.function.arguments or "{}"
+            arguments = json.loads(arguments_str)
+            
+            # Find the actual Python function
+            function_to_call = function_name_to_function[function_name]
+            
+            # Call the function (unpack dict as kwargs)
+            result = function_to_call(**arguments)
+            
+            # Append tool result to history
+            messages.append({
+                "role": "tool",                        # ← NEW role
+                "tool_call_id": tool_call.id,          # Link to request
+                "content": str(result)                 # Must be string
+            })
+        
+        # ═══════════════════════════════════════════════════
+        # API CALL #2: Send tool result back to LLM
+        # ═══════════════════════════════════════════════════
+        response = client.chat.completions.create(
+            model=os.getenv("MODEL"),
+            messages=messages
+        )
+        
+        message = response.choices[0].message
+        messages.append({
+            "role": "assistant",
+            "content": message.content
+        })
+        print(f"Assistant: {message.content}")
+```
+
+### Updated `tools.py`
+
+```python
+# ============================================================
+# File: tools.py
+# ============================================================
+
+from datetime import datetime
+
+
+def get_current_time():
+    """Returns the current date and time as a formatted string."""
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ─────────────────────────────────────────────────────────────
+# Tool schemas for the LLM
+# ─────────────────────────────────────────────────────────────
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_current_time",
+            "description": "Returns the current date and time as a formatted string.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    }
+]
+
+
+# ─────────────────────────────────────────────────────────────
+# Function-name → function mapping
+# Used when the LLM says "call get_current_time" (as a string)
+# ─────────────────────────────────────────────────────────────
+function_name_to_function = {
+    "get_current_time": get_current_time,
+}
+```
+
+---
+
+## Chapter 9: The Four Roles (Complete Picture)
+
+By this video, we've now seen **four roles**:
+
+| Role | Who | Purpose |
+|------|-----|---------|
+| `system` | Developer | Sets behavior/personality |
+| `user` | Human | Asks questions |
+| `assistant` | LLM | Replies (or requests tool calls) |
+| `tool` | Your code | Returns tool results to LLM |
+
+### Role Flow Diagram
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                  FOUR ROLES IN ACTION                        │
+│                                                              │
+│  [0] system    → "Act humble, under 20 words"               │
+│  [1] user      → "What time in Tokyo?"                      │
+│  [2] assistant → {tool_calls: [get_current_time]}           │  ← Tool request
+│  [3] tool      → "2025-01-15 20:30:45"                      │  ← Tool result
+│  [4] assistant → "The time in Tokyo is 8:30 PM."            │  ← Final answer
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Chapter 10: Understanding the Response Object
+
+### Printing the Full Response Reveals Hidden Fields
+
+```python
+print(response)
+```
+
+**Response for normal question ("Hello"):**
+```
+ChatCompletion(
+    choices=[
+        Choice(
+            message=Message(
+                content="Hello! How can I help?",
+                role="assistant",
+                tool_calls=None           ← No tool needed
+            ),
+            finish_reason="stop"          ← Normal completion
+        )
+    ]
+)
+```
+
+**Response for tool-required question ("What time in Tokyo?"):**
+```
+ChatCompletion(
+    choices=[
+        Choice(
+            message=Message(
+                content=None,             ← No content!
+                role="assistant",
+                tool_calls=[              ← Tool request present
+                    ToolCall(
+                        id="call_abc123",
+                        function=Function(
+                            name="get_current_time",
+                            arguments="{}"
+                        )
+                    )
+                ]
+            ),
+            finish_reason="tool_calls"    ← ← KEY: tells you why it stopped
+        )
+    ]
+)
+```
+
+### The `finish_reason` Field
+
+| Value | Meaning |
+|-------|---------|
+| `stop` | Normal completion — use `message.content` |
+| `tool_calls` | LLM paused for a tool call — run the tool, then call again |
+
+---
+
+## Chapter 11: The `function_name_to_function` Map
+
+### Why Do We Need This?
+
+The LLM sends the tool name as a **string** (e.g., `"get_current_time"`). Python cannot call a function from a string. We need a mapping:
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│              THE STRING → FUNCTION PROBLEM                   │
+│                                                              │
+│  LLM says: "call get_current_time"                          │
+│              └── this is a STRING                            │
+│                                                              │
+│  Python:    get_current_time()   ← needs actual function    │
+│                                                              │
+│  Solution:  function_name_to_function = {                   │
+│                 "get_current_time": get_current_time,       │
+│                 "get_weather": get_weather,                 │
+│                 ...                                          │
+│             }                                                │
+│                                                              │
+│  Usage:     function_name_to_function["get_current_time"]() │
+│             → actually calls the function                    │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### The `**arguments` Unpacking Trick
+
+The arguments come as a **dictionary**. But functions take individual parameters:
+
+```python
+arguments = {"city": "Tokyo", "unit": "celsius"}
+
+# ❌ WRONG: passing dict as single arg
+get_weather(arguments)
+
+# ✅ RIGHT: unpack dict as keyword arguments
+get_weather(**arguments)
+# Equivalent to: get_weather(city="Tokyo", unit="celsius")
+```
+
+**`**` = Dictionary unpacking operator in Python.**
+
+---
+
+## Chapter 12: Demo — Tool Calling Works
+
+### Test 1: Time Question
+
+```
+You: What is the current time?
+Assistant: The current time in Tokyo is 8:30 PM.    ← TOOL WORKED!
+```
+
+### Test 2: Weather (Before Adding Tool)
+
+```
+You: What is the weather in Seattle?
+Assistant: I don't have access to real-time weather data.   ← No weather tool yet
+```
+
+### Test 3: Normal Question (No Tool Needed)
+
+```
+You: Hello, how are you?
+Assistant: Hello! I'm doing well, thanks for asking.    ← No tool called
+```
+
+---
+
+## Full Architecture Diagram
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                    TOOL-CALLING ASSISTANT                            │
+│                                                                       │
+│  ┌──────────────────────────────────────────────────────────────┐    │
+│  │                     tools.py                                  │    │
+│  │                                                                │    │
+│  │  ┌────────────────────────────────────────────────────────┐  │    │
+│  │  │  def get_current_time():                               │  │    │
+│  │  │      return datetime.now().strftime(...)               │  │    │
+│  │  └────────────────────────────────────────────────────────┘  │    │
+│  │                                                                │    │
+│  │  ┌────────────────────────────────────────────────────────┐  │    │
+│  │  │  tools = [{type: "function", function: {              │  │    │
+│  │  │      name: "get_current_time",                         │  │    │
+│  │  │      description: "...",                                │  │    │
+│  │  │      parameters: {...}                                  │  │    │
+│  │  │  }}]                                                    │  │    │
+│  │  └────────────────────────────────────────────────────────┘  │    │
+│  │                                                                │    │
+│  │  ┌────────────────────────────────────────────────────────┐  │    │
+│  │  │  function_name_to_function = {                         │  │    │
+│  │  │      "get_current_time": get_current_time              │  │    │
+│  │  │  }                                                      │  │    │
+│  │  └────────────────────────────────────────────────────────┘  │    │
+│  └──────────────────────────────────────────────────────────────┘    │
+│                                                                       │
+│  ┌──────────────────────────────────────────────────────────────┐    │
+│  │                     assistant.py                              │    │
+│  │                                                                │    │
+│  │  LOOP:                                                         │    │
+│  │    user_input                                                  │    │
+│  │    messages.append(user)                                       │    │
+│  │                                                                │    │
+│  │    ┌─────────────── API CALL #1 ────────────────┐             │    │
+│  │    │ messages + tools → LLM                       │             │    │
+│  │    └──────────────────────────────────────────────┘             │    │
+│  │                                                                │    │
+│  │    if message.tool_calls is None:                              │    │
+│  │        → Print response (no tool needed)                       │    │
+│  │    else:                                                       │    │
+│  │        → For each tool_call:                                   │    │
+│  │            parse name + args                                   │    │
+│  │            lookup function                                     │    │
+│  │            run function(**args)                                │    │
+│  │            append {role: "tool", ...}                          │    │
+│  │                                                                │    │
+│  │        ┌─────────────── API CALL #2 ────────────────┐         │    │
+│  │        │ full history with tool results → LLM        │         │    │
+│  │        └──────────────────────────────────────────────┘         │    │
+│  │        → Print final response                                  │    │
+│  └──────────────────────────────────────────────────────────────┘    │
+│                                                                       │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Key Takeaways
+
+### 1. Core Concept (Interview-Ready)
+
+> **"The LLM does not run functions. It only says which function it wants the code to run."**
+
+### 2. The Two-API-Call Pattern
+
+Every tool-using query involves **two API calls**:
+- **Call #1**: messages + tools → LLM requests a tool
+- **Call #2**: messages + tool result → LLM formats final answer
+
+### 3. The Four Roles (Complete)
+
+```python
+{"role": "system",    "content": "..."}   # Developer
+{"role": "user",      "content": "..."}   # Human
+{"role": "assistant", "content": "..."}   # LLM
+{"role": "tool",      "content": "...",   # Code/tool result
+ "tool_call_id": "..."}
+```
+
+### 4. The Tool Schema Pattern
+
+```python
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "...",           # Matches Python function name
+            "description": "...",    # LLM uses this to decide
+            "parameters": {
+                "type": "object",
+                "properties": {...},
+                "required": [...]
+            }
+        }
+    }
+]
+```
+
+### 5. `finish_reason` Tells You What Happened
+
+| Value | Meaning |
+|-------|---------|
+| `stop` | Normal response — use `message.content` |
+| `tool_calls` | Tool requested — run it, then call LLM again |
+
+### 6. The Function Lookup Map
+
+You **must** maintain a map because the LLM returns function names as **strings**:
+```python
+function_name_to_function = {
+    "get_current_time": get_current_time,
+}
+```
+
+### 7. `**` Unpacks Dicts as Keyword Args
+
+```python
+arguments = {"city": "Tokyo"}
+get_weather(**arguments)   # == get_weather(city="Tokyo")
+```
+
+---
+
+## Common Errors & Fixes
+
+| Error | Cause | Fix |
+|-------|-------|-----|
+| `KeyError: 'get_current_time'` | Tool missing from map | Add to `function_name_to_function` |
+| `json.loads` fails | Arguments already a dict | Check `tool_call.function.arguments` |
+| `TypeError: function takes 0 args` | Passed dict without unpacking | Use `**arguments` |
+| Tool result not used | Forgot to append `role: "tool"` | Add `{"role": "tool", "tool_call_id": ..., "content": ...}` |
+| LLM never calls tool | Poor description | Improve tool `description` |
+| `tool_call.id` missing | Using older SDK version | Upgrade `openai` package |
+
+---
+
+## What's Next (Preview)
+
+The next videos will build on this foundation:
+
+1. **More tools** — Weather, calculator, web search, file operations
+2. **Multi-tool parallel calling** — LLM can request multiple tools at once
+3. **Error handling** — What if the tool fails?
+4. **RAG** — External knowledge base with vector search
+5. **Agents** — Multi-step reasoning and planning with tools
+
+### Preview: Adding a Weather Tool
+
+```python
+# In tools.py, add:
+def get_weather(city: str):
+    """Get weather for a city (fake implementation for demo)."""
+    return f"Weather in {city}: 22°C, partly cloudy"
+
+# Add to tools list:
+tools.append({
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get current weather for a city. Use when user asks about weather.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "description": "City name"}
+            },
+            "required": ["city"]
+        }
+    }
+})
+
+# Add to map:
+function_name_to_function["get_weather"] = get_weather
+```
+
+### Preview: What LLM Returns for `get_weather(city="Tokyo")`
+
+```json
+{
+  "role": "assistant",
+  "content": null,
+  "tool_calls": [{
+    "id": "call_xyz789",
+    "function": {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Tokyo\"}"
+    }
+  }],
+  "finish_reason": "tool_calls"
+}
+```
+
+Then your code runs:
+```python
+arguments = json.loads('{"city": "Tokyo"}')
+result = get_weather(**arguments)   # "Weather in Tokyo: 22°C"
+messages.append({
+    "role": "tool",
+    "tool_call_id": "call_xyz789",
+    "content": result
+})
+```
+
+---
+
+## Code Evolution Summary
+
+| Video | Feature Added | Key Change |
+|-------|---------------|------------|
+| 3 | Single call | `messages=[user]` |
+| 4 | Chat loop | `while True:` |
+| 5 | Memory | `messages = []`, append history |
+| 6 | System prompt | `messages.append({"role": "system"})` |
+| **7** | **Tool calling** | **`tools=` param + 2 API calls + `role: "tool"`** |
+
+---
+
+## Why This Matters
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                                                              │
+│  Before tool calling:                                        │
+│  └── LLM = closed book, stuck in training data              │
+│                                                              │
+│  After tool calling:                                         │
+│  └── LLM = can request the world (time, weather, DB, API)  │
+│                                                              │
+│  This is THE feature that transforms a chatbot              │
+│  into an AGENT. Every modern AI product (ChatGPT plugins,   │
+│  Claude tools, Gemini extensions) works this way.           │
+│                                                              │
+│  You now know the foundation of AI agents.                  │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 08. Tool Calling With Parameters | Add a Weather API Tool to Your AI Assistant (18:14)
+
 summaries advanced ai tutorial transcript in details along with useful code examples and diagrams
 
 
