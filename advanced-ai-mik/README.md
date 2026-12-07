@@ -4546,6 +4546,919 @@ messages.append({
 
 ## 08. Tool Calling With Parameters | Add a Weather API Tool to Your AI Assistant (18:14)
 
+## Overview
+
+This video builds on Video 7's tool calling foundation. You'll learn how to create a tool **with parameters** (not just parameterless like `get_current_time`) by adding a real **weather tool** that calls the free `wttr.in` API. Key focus: **how to define parameters in the tool schema** and **how to call external web APIs from Python**.
+
+---
+
+## Chapter 2: Recap of Video 7 — The Flow
+
+### The Tool Calling Flow (Refresher)
+
+```
+┌────────────────────────────────────────────────────────────────────┐
+│                    TOOL CALLING FLOW (Recap)                       │
+│                                                                     │
+│  INIT → OpenAI client → CHAT LOOP                                  │
+│                              │                                     │
+│                              ▼                                     │
+│                 ┌─────────────────────────┐                        │
+│                 │  Get user input         │                        │
+│                 │  e.g. "What's the time?"│                        │
+│                 └────────────┬────────────┘                        │
+│                              │                                     │
+│                    exit command? ──yes──► EXIT                     │
+│                              │ no                                  │
+│                              ▼                                     │
+│                 ┌─────────────────────────┐                        │
+│                 │ Append user msg to      │                        │
+│                 │ history                 │                        │
+│                 └────────────┬────────────┘                        │
+│                              │                                     │
+│                              ▼                                     │
+│                 ┌─────────────────────────┐                        │
+│                 │ CALL OLLAMA with        │                        │
+│                 │ messages + tools        │  ◄── API CALL #1       │
+│                 └────────────┬────────────┘                        │
+│                              │                                     │
+│                              ▼                                     │
+│                    ┌──────────────────┐                            │
+│                    │ tool_calls?      │                            │
+│                    │ (not None?)      │                            │
+│                    └────┬────────┬────┘                            │
+│                     yes │        │ no                              │
+│                         ▼        ▼                                 │
+│         ┌──────────────────┐   ┌─────────────────────┐             │
+│         │ For each tool:   │   │ Append assistant    │             │
+│         │  - call function │   │ msg to history      │             │
+│         │  - append result │   │ Print content       │             │
+│         │    to history    │   └─────────────────────┘             │
+│         │    (role: tool)  │                                       │
+│         └────────┬─────────┘                                       │
+│                  │                                                 │
+│                  ▼                                                 │
+│         ┌──────────────────┐                                       │
+│         │ CALL OLLAMA again│  ◄── API CALL #2                     │
+│         │ (with tool       │                                       │
+│         │  results)        │                                       │
+│         └────────┬─────────┘                                       │
+│                  │                                                 │
+│                  ▼                                                 │
+│         ┌──────────────────┐                                       │
+│         │ Append final     │                                       │
+│         │ response, print  │                                       │
+│         └──────────────────┘                                       │
+│                                                                    │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+### Current `tools.py` (from Video 7)
+
+```python
+# tools.py
+from datetime import datetime
+
+def get_current_time():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_current_time",
+            "description": "Returns the current date and time as a formatted string.",
+            "parameters": {
+                "type": "object",
+                "properties": {},       # ← Empty, no parameters!
+                "required": []
+            }
+        }
+    }
+]
+
+function_name_to_function = {
+    "get_current_time": get_current_time
+}
+```
+
+**Limitation:** `get_current_time` has **no parameters** — it's too simple a demo. We need a tool **with parameters**.
+
+---
+
+## Chapter 3: Demo — Assistant Cannot Answer Weather Questions
+
+### Test
+
+```
+You: Hi, can you tell me the weather of Seattle right now?
+Assistant: I don't track weather. Check a service for current conditions.
+```
+
+### Why It Fails
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                                                              │
+│  Assistant says "I don't track weather"                     │
+│                                                              │
+│  Reason:                                                     │
+│  ├── No weather tool defined                                │
+│  ├── LLM cannot access external APIs                        │
+│  └── Only knows training data                               │
+│                                                              │
+│  Fix: Add a weather tool with a `city` parameter            │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Chapter 4: The Free Weather API — `wttr.in`
+
+### What is `wttr.in`?
+
+A free, no-API-key weather service. Open in any browser:
+
+```
+https://wttr.in/Delhi
+https://wttr.in/London
+https://wttr.in/Seattle
+```
+
+### Format Options
+
+`wttr.in` supports different output formats via the `?format=N` query param:
+
+| Format | Output Style |
+|--------|--------------|
+| `?format=1` | Compact with weather icon (☁ +12°C) |
+| `?format=2` | Icon + temperature + wind |
+| **`?format=3`** | **City name + icon + temperature (cleanest)** |
+| `?format=4` | City + icon + temperature + wind speed |
+
+### Format Comparison
+
+```
+┌────────────────────────────────────────────────────────────┐
+│               FORMAT COMPARISON                            │
+│                                                             │
+│  ?format=1:  ☁ +12°C                                        │
+│  ?format=2:  ☁ 🌡 +12°C 💨 15km/h                          │
+│  ?format=3:  Delhi: ☁ +32°C        ◄── BEST (clean)        │
+│  ?format=4:  Delhi: ☁ +32°C 💨 15km/h                      │
+│                                                             │
+│  For our tool: use format=3                                │
+│  → Response: "Delhi: ☁ +32°C"                              │
+│  → Exactly what we want to show the user                   │
+│                                                             │
+└────────────────────────────────────────────────────────────┘
+```
+
+### Complete API URL for a City
+
+```
+https://wttr.in/{CITY}?format=3
+```
+
+**Example:**
+```python
+url = f"https://wttr.in/{city}?format=3"
+# If city = "Delhi" → https://wttr.in/Delhi?format=3
+# Response: "Delhi: ☁ +32°C"
+```
+
+---
+
+## Chapter 5: Calling the API from Python — `requests`
+
+### What is `requests`?
+
+A **third-party** Python library for HTTP requests. Not built into Python — must be installed.
+
+**Install:**
+```bash
+pip install requests
+```
+
+### Basic `requests` Usage
+
+```python
+import requests
+
+url = "https://wttr.in/Delhi?format=3"
+
+response = requests.get(url, timeout=10)
+#                                   │
+#                                   └── Give up after 10 seconds
+
+print(response.text)   # The weather string
+```
+
+### What is `response`?
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                    RESPONSE OBJECT                           │
+│                                                              │
+│  response = requests.get(url)                               │
+│                                                              │
+│  response.text      → "Delhi: ☁ +32°C"   ◄── we want this   │
+│  response.status_code → 200                                  │
+│  response.json()    → (if API returns JSON)                 │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Chapter 6: Writing the Weather Tool
+
+### Step 1: Create the Function in `tools.py`
+
+```python
+# tools.py (additions)
+
+import requests
+from datetime import datetime
+
+
+def get_current_time():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ─── NEW: Weather tool with a parameter ──────────────────────
+def get_city_weather(city: str) -> str:
+    """
+    Returns current live weather for the given city.
+    
+    Args:
+        city: The city name, e.g. "Delhi", "Seattle"
+    
+    Returns:
+        A formatted weather string like "Delhi: ☁ +32°C"
+    """
+    url = f"https://wttr.in/{city}?format=3"
+    response = requests.get(url, timeout=10)
+    return response.text
+```
+
+### Function Anatomy Diagram
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│         get_city_weather(city) FLOW                          │
+│                                                              │
+│  Input: city = "Delhi"                                       │
+│       │                                                      │
+│       ▼                                                      │
+│  Build URL: f"https://wttr.in/{city}?format=3"              │
+│       │                                                      │
+│       ▼                                                      │
+│  URL = "https://wttr.in/Delhi?format=3"                     │
+│       │                                                      │
+│       ▼                                                      │
+│  requests.get(url, timeout=10)                              │
+│       │                                                      │
+│       ▼                                                      │
+│  HTTP GET → wttr.in server                                  │
+│       │                                                      │
+│       ▼                                                      │
+│  Response text: "Delhi: ☁ +32°C"                            │
+│       │                                                      │
+│       ▼                                                      │
+│  Return the text to caller                                  │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### The f-string Trick for URL Building
+
+```python
+city = "Delhi"
+url = f"https://wttr.in/{city}?format=3"
+#             ▲         ▲
+#             │         └── {city} gets replaced with "Delhi"
+#             └── f-string (f before quotes)
+
+# Result: "https://wttr.in/Delhi?format=3"
+```
+
+---
+
+## Chapter 7: The Tool Schema — WITH Parameters
+
+### The New Schema
+
+```python
+tools = [
+    # ─── Existing: no parameters ───
+    {
+        "type": "function",
+        "function": {
+            "name": "get_current_time",
+            "description": "Returns the current date and time as a formatted string.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    
+    # ─── NEW: with parameters ───
+    {
+        "type": "function",
+        "function": {
+            "name": "get_city_weather",
+            "description": "This tool returns the current and live weather of a given city.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {
+                        "type": "string",
+                        "description": "City to get the weather for."
+                    }
+                },
+                "required": ["city"]     # ← city is mandatory
+            }
+        }
+    }
+]
+```
+
+### Schema Anatomy for Parameters
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│              TOOL SCHEMA WITH PARAMETERS                      │
+│                                                               │
+│  "parameters": {                                              │
+│    "type": "object",           ◄── Always "object"           │
+│                                                               │
+│    "properties": {                                            │
+│      "city": {                 ◄── Parameter NAME             │
+│        "type": "string",       ◄── Parameter TYPE             │
+│        "description": "..."    ◄── What it means             │
+│      },                                                       │
+│      "unit": {                 ◄── (If you had more params)  │
+│        "type": "string",                                      │
+│        "enum": ["c", "f"]      ◄── Restricts allowed values  │
+│      }                                                        │
+│    },                                                         │
+│                                                               │
+│    "required": ["city"]        ◄── Mandatory param names     │
+│  }                                                            │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Best Practices for Schema Fields
+
+| Field | Rules |
+|-------|-------|
+| **name** | Must match Python function name exactly |
+| **description** | Detailed — the LLM decides *when* to call based on this |
+| **properties.city.type** | `string`, `integer`, `number`, `boolean`, `array`, `object` |
+| **properties.city.description** | Clear, specific |
+| **required** | List all mandatory parameter names |
+
+### ⚠️ Description is Critical
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                                                              │
+│  BAD description:                                           │
+│  "Does something with city"                                 │
+│  → LLM won't know when to use it                            │
+│                                                              │
+│  GOOD description:                                          │
+│  "This tool returns the current and live weather of a       │
+│   given city."                                              │
+│  → LLM clearly understands the tool's purpose               │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Chapter 8: Register the Tool in the Map
+
+### `function_name_to_function` Map
+
+The LLM returns function names as **strings**. We need a lookup map:
+
+```python
+function_name_to_function = {
+    "get_current_time": get_current_time,
+    "get_city_weather": get_city_weather,   # ← NEW
+}
+```
+
+### How It's Used in the Assistant
+
+```python
+for tool_call in message.tool_calls:
+    function_name = tool_call.function.name        # e.g. "get_city_weather"
+    arguments_str = tool_call.function.arguments   # e.g. '{"city": "Delhi"}'
+    
+    arguments = json.loads(arguments_str)          # {"city": "Delhi"}
+    
+    # Look up real function
+    function = function_name_to_function[function_name]
+    
+    # Call with unpacked arguments
+    result = function(**arguments)                 # get_city_weather(city="Delhi")
+    
+    messages.append({
+        "role": "tool",
+        "tool_call_id": tool_call.id,
+        "content": str(result)
+    })
+```
+
+---
+
+## Chapter 9: The Beautiful Design — Zero Assistant Code Change
+
+### Key Insight
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                                                              │
+│  To add a NEW tool:                                         │
+│                                                              │
+│  ✅ ONLY modify tools.py                                    │
+│     ├── Write the function                                  │
+│     ├── Add to `tools` schema list                          │
+│     └── Add to `function_name_to_function` map              │
+│                                                              │
+│  ❌ NEVER touch assistant.py                                │
+│                                                              │
+│  This is separation of concerns — the assistant doesn't     │
+│  need to know what tools exist. It just passes them along.  │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### The "Add a Tool" Checklist
+
+```
+┌──────────────────────────────────────────────────────┐
+│  ADDING A NEW TOOL — 3 STEPS                          │
+├──────────────────────────────────────────────────────┤
+│                                                       │
+│  Step 1  Define the Python function                  │
+│          def get_city_weather(city: str) -> str: ...  │
+│                                                       │
+│  Step 2  Add schema to `tools` list                  │
+│          {                                            │
+│            "type": "function",                        │
+│            "function": {name, description, params}    │
+│          }                                            │
+│                                                       │
+│  Step 3  Add to `function_name_to_function` map      │
+│          {"get_city_weather": get_city_weather}       │
+│                                                       │
+│  That's it. assistant.py needs no changes.            │
+│                                                       │
+└──────────────────────────────────────────────────────┘
+```
+
+---
+
+## Chapter 10: Install `requests` and Run
+
+### Install
+
+```bash
+pip install requests
+```
+
+**Why:** Without it, you get:
+```
+ModuleNotFoundError: No module named 'requests'
+```
+
+### Run the Assistant
+
+```bash
+python3 assistant.py
+```
+
+### Demo Results
+
+**Test 1: Weather**
+```
+You: Hi, can you tell me the weather of Delhi right now?
+Assistant: Delhi: ☁ +32°C. Hope this helps.
+```
+
+**Test 2: Time (still works from Video 7)**
+```
+You: Can you tell me what time is it now?
+Assistant: The current time is 2025-01-15 20:30:45.
+```
+
+**Test 3: Normal chat**
+```
+You: Hello, how are you?
+Assistant: Hello! I'm doing well, thanks. How can I help?
+```
+
+---
+
+## Chapter 11: How the LLM Handles Multiple Tools
+
+### LLM's Decision Process
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                                                              │
+│  User asks: "What is the weather of Delhi?"                 │
+│                                                              │
+│  Sent to LLM:                                                │
+│  ├── User message                                            │
+│  ├── Tool 1: get_current_time (no params)                   │
+│  └── Tool 2: get_city_weather (takes city)                  │
+│                                                              │
+│  LLM reasoning:                                              │
+│  "User wants weather, not time.                            │
+│   get_city_weather is the right tool.                       │
+│   I need to extract 'Delhi' from their question             │
+│   and pass as `city`."                                      │
+│                                                              │
+│  LLM response:                                               │
+│  tool_calls: [{                                              │
+│    "function": {                                             │
+│      "name": "get_city_weather",                            │
+│      "arguments": "{\"city\": \"Delhi\"}"                   │
+│    }                                                         │
+│  }]                                                          │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### LLM Does Argument Extraction
+
+```
+User: "What's the weather of Delhi and Gurgaon?"
+
+LLM: hmm... two cities mentioned. Should I call the tool twice?
+
+LLM may respond:
+{
+  "tool_calls": [
+    {"function": {"name": "get_city_weather", "arguments": "{\"city\": \"Delhi\"}"}},
+    {"function": {"name": "get_city_weather", "arguments": "{\"city\": \"Gurgaon\"}"}}
+  ]
+}
+
+Your code: for-loop over tool_calls handles BOTH!
+→ Both cities get weather fetched
+→ Both results appended
+→ LLM formats combined response
+```
+
+**This is why `tool_calls` is an ARRAY** — the LLM may request multiple tool invocations per turn.
+
+---
+
+## Chapter 12: Full Request/Response Trace
+
+### Request #1 → LLM
+
+```json
+{
+  "model": "qwen3:4b",
+  "messages": [
+    {"role": "system", "content": "Act like a very humble agent..."},
+    {"role": "user",   "content": "What's the weather of Delhi?"}
+  ],
+  "tools": [
+    {"type": "function", "function": {"name": "get_current_time", ...}},
+    {"type": "function", "function": {"name": "get_city_weather", ...}}
+  ]
+}
+```
+
+### Response #1 ← LLM
+
+```json
+{
+  "choices": [{
+    "message": {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [{
+        "id": "call_abc123",
+        "function": {
+          "name": "get_city_weather",
+          "arguments": "{\"city\": \"Delhi\"}"
+        }
+      }]
+    },
+    "finish_reason": "tool_calls"
+  }]
+}
+```
+
+### Your Code Runs the Tool
+
+```python
+# Parsed arguments
+arguments = {"city": "Delhi"}
+
+# Real function lookup
+func = function_name_to_function["get_city_weather"]
+
+# Call with unpacked dict
+result = func(**arguments)        # → get_city_weather(city="Delhi")
+# result = "Delhi: ☁ +32°C"
+
+# Append tool result
+messages.append({
+    "role": "tool",
+    "tool_call_id": "call_abc123",
+    "content": "Delhi: ☁ +32°C"
+})
+```
+
+### Request #2 → LLM (with tool result)
+
+```json
+{
+  "model": "qwen3:4b",
+  "messages": [
+    {"role": "system",    "content": "Act humble..."},
+    {"role": "user",      "content": "What's the weather of Delhi?"},
+    {"role": "assistant", "content": null, "tool_calls": [...]},
+    {"role": "tool",      "tool_call_id": "call_abc123",
+                          "content": "Delhi: ☁ +32°C"}
+  ]
+}
+```
+
+### Response #2 ← LLM (final answer)
+
+```json
+{
+  "choices": [{
+    "message": {
+      "role": "assistant",
+      "content": "Delhi: ☁ +32°C. Hope this helps."
+    },
+    "finish_reason": "stop"
+  }]
+}
+```
+
+---
+
+## Complete Diagram: Full System Architecture
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                    WEATHER TOOL ASSISTANT                            │
+│                                                                       │
+│  ┌──────────────────────────────────────────────────────────────┐    │
+│  │                     tools.py                                  │    │
+│  │                                                                │    │
+│  │  ┌────────────────────────────────────────────────────────┐  │    │
+│  │  │ def get_current_time():                               │  │    │
+│  │  │     return datetime.now().strftime(...)               │  │    │
+│  │  └────────────────────────────────────────────────────────┘  │    │
+│  │                                                                │    │
+│  │  ┌────────────────────────────────────────────────────────┐  │    │
+│  │  │ def get_city_weather(city):                           │  │    │
+│  │  │     url = f"https://wttr.in/{city}?format=3"          │  │    │
+│  │  │     r = requests.get(url, timeout=10)                 │  │    │
+│  │  │     return r.text                                     │  │    │
+│  │  └────────────────────────────────────────────────────────┘  │    │
+│  │                                                                │    │
+│  │  tools = [                                                    │    │
+│  │    {function: get_current_time, params: {}},                 │    │
+│  │    {function: get_city_weather,                              │    │
+│  │     params: {city: {type: "string", required: true}}}         │    │
+│  │  ]                                                            │    │
+│  │                                                                │    │
+│  │  function_name_to_function = {                               │    │
+│  │    "get_current_time": get_current_time,                     │    │
+│  │    "get_city_weather": get_city_weather                      │    │
+│  │  }                                                            │    │
+│  └──────────────────────────────────────────────────────────────┘    │
+│                                                                       │
+│  ┌──────────────────────────────────────────────────────────────┐    │
+│  │                     assistant.py                              │    │
+│  │                                                                │    │
+│  │  UNCHANGED from Video 7!                                       │    │
+│  │                                                                │    │
+│  │  while True:                                                   │    │
+│  │    user_input = input("You: ")                                 │    │
+│  │    messages.append(user)                                       │    │
+│  │                                                                │    │
+│  │    response = client.chat.completions.create(                  │    │
+│  │        model, messages, tools=tools                            │    │
+│  │    )                                                           │    │
+│  │                                                                │    │
+│  │    if response.tool_calls:                                     │    │
+│  │      for tool_call in response.tool_calls:                     │    │
+│  │        fn = function_name_to_function[name]                    │    │
+│  │        result = fn(**json.loads(args))                         │    │
+│  │        messages.append({"role": "tool", ...})                  │    │
+│  │                                                                │    │
+│  │      response = client.chat.completions.create(...)            │    │
+│  │      messages.append({"role": "assistant", ...})               │    │
+│  │      print(content)                                            │    │
+│  └──────────────────────────────────────────────────────────────┘    │
+│                                                                       │
+│  ┌──────────────────────────────────────────────────────────────┐    │
+│  │                  EXTERNAL DEPENDENCIES                        │    │
+│  │                                                                │    │
+│  │  ┌──────────────┐         ┌──────────────────────┐           │    │
+│  │  │  OLLAMA      │         │  wttr.in             │           │    │
+│  │  │  localhost:  │         │  (free weather API)  │           │    │
+│  │  │  11434       │         │                      │           │    │
+│  │  └──────────────┘         └──────────────────────┘           │    │
+│  │                                                                │    │
+│  │  pip install requests  → enables HTTP calls                   │    │
+│  └──────────────────────────────────────────────────────────────┘    │
+│                                                                       │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Key Takeaways
+
+### 1. Parameters in Tool Schema
+
+```python
+"parameters": {
+    "type": "object",
+    "properties": {
+        "city": {
+            "type": "string",
+            "description": "City to get the weather for."
+        }
+    },
+    "required": ["city"]
+}
+```
+
+### 2. Function with Parameters
+
+```python
+def get_city_weather(city: str) -> str:
+    url = f"https://wttr.in/{city}?format=3"
+    return requests.get(url, timeout=10).text
+```
+
+### 3. `requests` Library
+
+```python
+import requests
+
+response = requests.get(url, timeout=10)
+# response.text → body string
+# response.json() → parsed JSON (if applicable)
+```
+
+### 4. Adding a Tool = 3 Changes (All in `tools.py`)
+
+```
+1. Write the Python function
+2. Add schema to `tools` list
+3. Add to `function_name_to_function` map
+```
+
+**`assistant.py` remains untouched.**
+
+### 5. Description Quality Matters
+
+The LLM uses `description` to:
+- Decide *whether* to call the tool
+- Decide *which* tool to call (if multiple)
+- Extract arguments from user input
+
+### 6. `tool_calls` is an Array
+
+The LLM can request **multiple tools at once** (e.g., weather for two cities). Always use a `for` loop, never assume a single tool.
+
+---
+
+## Common Errors & Fixes
+
+| Error | Cause | Fix |
+|-------|-------|-----|
+| `ModuleNotFoundError: requests` | Not installed | `pip install requests` |
+| `KeyError: 'get_city_weather'` | Missing map entry | Add to `function_name_to_function` |
+| `TypeError: get_city_weather() missing 1 required positional argument: 'city'` | Arguments not parsed | Ensure `json.loads(...)` before `**` |
+| LLM never uses weather tool | Poor `description` | Make it explicit: "returns live weather for a given city" |
+| `requests.exceptions.Timeout` | Slow API response | Increase `timeout=` or retry |
+| Weather shows wrong city | URL not encoded | Consider `requests.utils.quote(city)` for city names with spaces/special chars |
+
+---
+
+## Security Note: URL Injection
+
+If a user passes a malicious `city`, it could break the URL:
+
+```python
+# Vulnerable:
+url = f"https://wttr.in/{city}?format=3"
+# city = "../../etc/passwd" → https://wttr.in/../../etc/passwd?format=3
+
+# Safer (URL-encode):
+from urllib.parse import quote
+url = f"https://wttr.in/{quote(city)}?format=3"
+```
+
+The LLM usually only extracts real city names, but if you allow arbitrary strings, always encode.
+
+---
+
+## Comparison: Two Tools Side-by-Side
+
+| Feature | `get_current_time` | `get_city_weather` |
+|---------|-------------------|--------------------|
+| Parameters | None (`{}`) | `city` (string) |
+| Uses external API | No (local `datetime`) | Yes (`wttr.in`) |
+| Extra deps | None (stdlib) | `requests` (pip) |
+| Schema `properties` | `{}` | `{"city": {...}}` |
+| Schema `required` | `[]` | `["city"]` |
+| Demo query | "What time is it?" | "Weather in Delhi?" |
+
+---
+
+## What's Next (Preview)
+
+The video mentions:
+> "One more small video on tool calling will come, then we move to the next topic."
+
+Expected next steps:
+
+1. **Another tool-calling video** — likely multi-tool requests or error handling
+2. **Then a new topic** — likely RAG or Agents
+
+### Preview: Ideas for More Tools (Assignment)
+
+The instructor asks viewers to **write their own tools** and share in comments. Ideas:
+
+```python
+# Calculator
+def calculate(expression: str) -> str:
+    return str(eval(expression))    # (unsafe — use `sympy` in real code)
+
+# Web search
+def search(query: str) -> str:
+    # call SerpAPI / DuckDuckGo
+    ...
+
+# Database query
+def query_db(table: str, filters: dict) -> list:
+    ...
+
+# Stock price
+def get_stock_price(symbol: str) -> str:
+    # call yfinance
+    ...
+
+# Currency conversion
+def convert_currency(amount: float, from_cur: str, to_cur: str) -> str:
+    # call exchangerate API
+    ...
+```
+
+---
+
+## Final Note: Why This Matters
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                                                              │
+│  Before this video:                                         │
+│  └── Tools had no parameters (useless for real work)        │
+│                                                              │
+│  After this video:                                          │
+│  └── Tools can take INPUTS from the user's question         │
+│      (city, query, ID, amount...)                           │
+│                                                              │
+│  This unlocks EVERYTHING:                                    │
+│  ├── Search engines (query param)                           │
+│  ├── Database lookups (ID param)                            │
+│  ├── APIs (any parameterized call)                          │
+│  ├── File operations (path param)                           │
+│  └── Every real-world AI agent capability                   │
+│                                                              │
+│  With parameterized tools + the LLM's reasoning,            │
+│  you can build genuine agents — not just chatbots.          │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+---
+
 ## 09. How AI Agents Use Multiple Tools | Chained Tool Calling Explained (44:53)
 
 summaries advanced ai tutorial transcript in details along with useful code examples and diagrams
