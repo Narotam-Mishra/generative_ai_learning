@@ -4546,6 +4546,8 @@ messages.append({
 
 ## 08. Tool Calling With Parameters | Add a Weather API Tool to Your AI Assistant (18:14)
 
+## 09. How AI Agents Use Multiple Tools | Chained Tool Calling Explained (44:53)
+
 summaries advanced ai tutorial transcript in details along with useful code examples and diagrams
 
 
