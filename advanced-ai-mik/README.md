@@ -5461,6 +5461,773 @@ def convert_currency(amount: float, from_cur: str, to_cur: str) -> str:
 
 ## 09. How AI Agents Use Multiple Tools | Chained Tool Calling Explained (44:53)
 
+## Overview
+
+This video introduces **Chained (Sequential) Tool Calling** — where one tool's output feeds into another tool's input. This is the **first real step toward building AI Agents**. You'll see the current code fail on dependency-based questions, then fix it with a retry loop (the "Agent Loop"), and finally add safety guards (`MAX_STEPS` + error handling).
+
+---
+
+## Chapter 2: Recap of Video 8
+
+### Current Assistant State
+
+```python
+# tools.py has TWO tools now
+def get_current_time():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+def get_city_weather(city: str) -> str:
+    url = f"https://wttr.in/{city}?format=3"
+    return requests.get(url, timeout=10).text
+```
+
+**What works:**
+- ✅ "What's the weather in Delhi?" → calls `get_city_weather("Delhi")`
+- ✅ "What time is it?" → calls `get_current_time()`
+
+**What is tested next:** Multi-tool and dependency-based queries.
+
+---
+
+## Chapter 3: Experiments & Post-Mortem — Reading the LLM's Reasoning
+
+### Experiment 1: Single Tool Call with Reasoning Trace
+
+**Query:** `"Hey what is the current time?"`
+
+**Printed full response (post-mortem view):**
+
+```python
+ChatCompletion(
+    choices=[
+        Choice(
+            message=Message(
+                content=None,               # ← Empty! Tool call incoming
+                role="assistant",
+                tool_calls=[
+                    ToolCall(
+                        id="call_abc123",
+                        function=Function(
+                            name="get_current_time",
+                            arguments="{}"
+                        )
+                    )
+                ]
+            ),
+            finish_reason="tool_calls"
+        )
+    ]
+)
+```
+
+**Note the new `reasoning` field** in modern models:
+
+> *"The user is asking for the current time. Let me check the tools provided. There is a function called `get_current_time` that returns the current date and time. I don't need any arguments for that. So I should call that function. The other tool is for weather, which is not relevant here. Just to make sure I use the right function. Let me structure the tool call in JSON as specified. The user wants the response under 10 words."*
+
+**What this tells us:**
+- The model **reads** the tool list before deciding
+- It **filters** irrelevant tools (weather discarded)
+- It **remembers** the system prompt ("under 10 words")
+- It **builds** the tool call in the correct JSON schema
+
+### Experiment 2: Parallel Tool Calls
+
+**Query:** `"Hey, can you tell me the weather of Bangalore and also tell me the current time?"`
+
+**LLM reasoning trace:**
+
+> *"Let's see. The user wants the weather for Bangalore and the current time. First I need to check the available tools. There is a `get_current_time` — identifies as time tool. There is `get_city_weather` — identifies as weather tool. Wait, the user asks for both. So I need to make two separate tool calls. Let me check the structure."*
+
+**LLM response — two tool calls returned together:**
+
+```json
+{
+  "role": "assistant",
+  "content": null,
+  "tool_calls": [
+    {"id": "call_1", "function": {"name": "get_city_weather", "arguments": "{\"city\": \"Bangalore\"}"}},
+    {"id": "call_2", "function": {"name": "get_current_time", "arguments": "{}"}}
+  ]
+}
+```
+
+**Both tools are independent** — they don't need each other's results. This is **Parallel Tool Calling**.
+
+### Experiment 3: The Dependency Problem (Chained Scenario)
+
+**Query:** `"Tell me the weather of the city where I live."`
+
+**LLM reasoning trace:**
+
+> *"The user wants to know the weather of the city where they live. Wait — the problem is the function `get_city_weather` requires a city name parameter. The user did not specify the city. So I can't call the function without that information. I need to check if there's a way to get the user's current city. But looking at the tools provided, there is only `get_current_time` and `get_city_weather`. The `get_current_time` function doesn't give city info. So I cannot determine the user's city."*
+
+**LLM response — no tool call:**
+
+```json
+{
+  "role": "assistant",
+  "content": "I don't know your city."
+}
+```
+
+### Finding: We Need a Tool to Fetch the User's City
+
+Add a `get_user_city` tool (dummy implementation for testing):
+
+```python
+def get_user_city():
+    return "Bangalore"   # In real life: geolocation / IP lookup / user profile DB
+```
+
+Add to schema and map:
+
+```python
+tools.append({
+    "type": "function",
+    "function": {
+        "name": "get_user_city",
+        "description": (
+            "Returns the city where the user lives. "
+            "Use when the user says 'my city', 'where I live', 'my location', or 'my home' "
+            "without naming the city."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []}
+    }
+})
+
+function_name_to_function["get_user_city"] = get_user_city
+```
+
+### Experiment 4: Retry with `get_user_city` (Still Broken!)
+
+**Query:** `"Tell me the weather of the city where I live."`
+
+**LLM reasoning trace (first pass):**
+
+> *"The user is asking for the weather of the city where they live. Let me check the tools provided. There is a function called `get_user_city` that returns the user's city. Very good. They mention things like 'my city' or 'where I live'. So first I need to get their city. Then once I have the city name, I can use `get_city_weather` with that city to get the weather. I don't need to call another function right now. Just get the user's city first. After getting the city, then I will again tell the Python code: now call `get_city_weather` with the city name that came from `get_user_city`. For now, the immediate response is to call `get_user_city`. So the first tool call is `get_user_city`."*
+
+**LLM returns one tool call:** `get_user_city`
+
+**Your code runs it → result "Bangalore" → appended to history.**
+
+**LLM is called again — but this time your code broke:**
+
+```python
+# ❌ CURRENT BUG: This only checks ONCE. No loop for re-checking.
+if message.tool_calls is not None:
+    # ... run tools, append results ...
+    response = client.chat.completions.create(messages=messages)   # Second call
+    # ← Assumes this returns a final answer. WRONG!
+```
+
+**The LLM wanted to call `get_city_weather("Bangalore")` on this second turn, but our code assumed it was the final answer.**
+
+### The Core Bug — Visualized
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│              WHAT SHOULD HAPPEN (desired)                    │
+│                                                              │
+│  Turn 1: LLM → tool_call: get_user_city                     │
+│  Code: run → "Bangalore" → append result                    │
+│  Turn 2: LLM → tool_call: get_city_weather("Bangalore")     │
+│  Code: run → "Bangalore: ☁ 24°C" → append result            │
+│  Turn 3: LLM → final content: "It's 24°C in Bangalore"      │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────┐
+│              WHAT HAPPENED (buggy)                           │
+│                                                              │
+│  Turn 1: LLM → tool_call: get_user_city                     │
+│  Code: run → "Bangalore" → append result                    │
+│  Turn 2: LLM → tool_call: get_city_weather("Bangalore")     │
+│  Code: ❌ assumes it's final content. Never runs weather!   │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### Why Parallel ≠ Chained
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│             PARALLEL TOOL CALLS                              │
+│                                                              │
+│  "Weather in Bangalore + current time"                       │
+│                                                              │
+│  get_city_weather("Bangalore")  ─┐                           │
+│  get_current_time()             ─┼──→ Both sent together     │
+│                                  │    in ONE round           │
+│                                  │                           │
+│  Independent. No ordering. Both done simultaneously.         │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────┐
+│             CHAINED TOOL CALLS (Sequential)                  │
+│                                                              │
+│  "Weather where I live"                                      │
+│                                                              │
+│  Turn 1: get_user_city()          → "Bangalore"              │
+│              │                                               │
+│              ▼ (needs the result to know the city)          │
+│  Turn 2: get_city_weather("Bangalore") → "24°C"             │
+│              │                                               │
+│              ▼                                               │
+│  Turn 3: final content: "It's 24°C in Bangalore"             │
+│                                                              │
+│  Tool 2 DEPENDS on Tool 1's result. Must be sequential.     │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+**Interview tip:** This parallel-vs-sequential distinction is commonly asked.
+
+---
+
+## Chapter 5: The Fix — Chained Tool Calling Loop
+
+### The Solution: `while True` Around the API Call
+
+Instead of one API call + one check, we **keep calling the LLM until it stops requesting tools**.
+
+### Before vs After
+
+```python
+# ═════════════════════════════════════════════════════════════
+# BEFORE (Video 7-8): single check — breaks on chains
+# ═════════════════════════════════════════════════════════════
+while True:                            # ← outer chat loop
+    user_input = input("You: ")
+    messages.append({"role": "user", "content": user_input})
+    
+    response = client.chat.completions.create(
+        model=MODEL, messages=messages, tools=tools
+    )
+    message = response.choices[0].message
+    
+    if message.tool_calls is not None:       # ← checked ONCE
+        messages.append(message)
+        for tc in message.tool_calls:
+            run_and_append(tc)
+        response = client.chat.completions.create(   # one follow-up
+            model=MODEL, messages=messages
+        )
+        message = response.choices[0].message
+    
+    messages.append({"role": "assistant", "content": message.content})
+    print(f"Assistant: {message.content}")
+```
+
+### After (Video 9): Inner Loop Until No More Tool Calls
+
+```python
+# ═════════════════════════════════════════════════════════════
+# AFTER: chained tool calling loop
+# ═════════════════════════════════════════════════════════════
+while True:                            # ← outer chat loop
+    user_input = input("You: ")
+    if user_input.lower() in ["exit", "quit", "bye"]:
+        break
+    messages.append({"role": "user", "content": user_input})
+    
+    # ─── CHAINED TOOL CALLING LOOP ───────────────────────
+    while True:
+        response = client.chat.completions.create(
+            model=MODEL, messages=messages, tools=tools
+        )
+        message = response.choices[0].message
+        
+        # No more tool calls → LLM gave final answer → exit inner loop
+        if message.tool_calls is None:
+            break
+        
+        # Append the assistant's tool-call request
+        messages.append(message)
+        
+        # Run each requested tool
+        for tool_call in message.tool_calls:
+            function_name = tool_call.function.name
+            arguments = json.loads(tool_call.function.arguments or "{}")
+            result = function_name_to_function[function_name](**arguments)
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": str(result)
+            })
+    # ─── END OF CHAINED LOOP ─────────────────────────────
+    
+    # Loop exited via break — message.content is the final response
+    messages.append({"role": "assistant", "content": message.content})
+    print(f"Assistant: {message.content}")
+```
+
+### Flow Diagram: Chained Loop
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                 CHAINED TOOL CALLING LOOP                       │
+│                                                                  │
+│          User asks: "Weather where I live?"                     │
+│                       │                                          │
+│                       ▼                                          │
+│         ┌──────────────────────────┐                            │
+│         │  Call LLM with tools     │ ◄────┐                     │
+│         └────────────┬─────────────┘      │                     │
+│                      │                    │                     │
+│                      ▼                    │                     │
+│          ┌───────────────────────┐        │                     │
+│          │ tool_calls present?   │        │                     │
+│          └─────┬─────────────┬───┘        │                     │
+│             yes│             │no          │                     │
+│                ▼             ▼            │                     │
+│      ┌──────────────────┐  ┌──────────┐  │                     │
+│      │ For each tool:   │  │  break   │  │                     │
+│      │ • parse name/args│  │  final   │  │                     │
+│      │ • run function   │  │  answer  │  │                     │
+│      │ • append result  │  └──────────┘  │                     │
+│      └────────┬─────────┘                │                     │
+│               │                          │                     │
+│               └──────────────────────────┘                     │
+│                  (loop back for next round)                    │
+│                                                                  │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### Behaviour on the Chained Query
+
+```
+Round 1:  LLM → tool_call: get_user_city()
+          Code: run → "Bangalore" → append {role: "tool"}
+
+Round 2:  LLM → tool_call: get_city_weather("Bangalore")
+          Code: run → "Bangalore: ☁ 24°C" → append {role: "tool"}
+
+Round 3:  LLM → no tool_calls, content = "It's 24°C in Bangalore"
+          Code: break → print final answer ✅
+```
+
+---
+
+## Chapter 7: Hardening the Loop — Safety Guards
+
+### Problem 1: Infinite Loop Risk
+
+The `while True` loop can loop **forever** if the model keeps requesting tool calls. LLMs are **non-deterministic** — a buggy response can trigger endless loops.
+
+**Fix: Replace `while True` with `for step in range(MAX_STEPS)`.**
+
+```python
+MAX_STEPS = 5     # Safety limit — max number of model rounds per user query
+```
+
+### Problem 2: Tool Crashes
+
+If any tool raises an exception (network error, bad args, etc.), the whole program crashes. The model should **know** the tool failed so it can decide what to tell the user.
+
+**Fix: Wrap the function call in `try/except` and append the error message as a tool result.**
+
+### Updated Safe Code
+
+```python
+MAX_STEPS = 5
+FALLBACK_MESSAGE = "Sorry, I could not finish this within the step limit."
+
+while True:                                              # outer chat loop
+    user_input = input("You: ")
+    if user_input.lower() in ["exit", "quit", "bye"]:
+        break
+    messages.append({"role": "user", "content": user_input})
+
+    message = None
+    for step in range(MAX_STEPS):                        # inner tool loop
+        response = client.chat.completions.create(
+            model=MODEL, messages=messages, tools=tools
+        )
+        message = response.choices[0].message
+
+        if message.tool_calls is None:
+            break                                        # ← normal exit
+
+        messages.append(message)
+        for tool_call in message.tool_calls:
+            function_name = tool_call.function.name
+            result = None
+            try:
+                arguments = json.loads(tool_call.function.arguments or "{}")
+                function = function_name_to_function[function_name]
+                result = function(**arguments)
+            except Exception as e:
+                result = f"Error while running {function_name}: {e}"
+
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": str(result)
+            })
+
+    else:
+        # ── for-else: runs ONLY if the loop finished without break ──
+        # Means MAX_STEPS were exhausted — model never gave a final answer
+        messages.append({"role": "assistant", "content": FALLBACK_MESSAGE})
+        print(f"Assistant: {FALLBACK_MESSAGE}")
+        continue                                          # next user input
+
+    # Loop broke normally → message.content is the final answer
+    messages.append({"role": "assistant", "content": message.content})
+    print(f"Assistant: {message.content}")
+```
+
+---
+
+## Chapter 9: Python's `for … else` — Elegant Fallback
+
+### The Trick
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                                                              │
+│  In Python, an `else` after a `for` loop runs ONLY when      │
+│  the loop completes normally — WITHOUT a `break`.            │
+│                                                              │
+│  for step in range(MAX_STEPS):                              │
+│      ...                                                     │
+│      if message.tool_calls is None:                         │
+│          break               ← breaks out                   │
+│  else:                                                       │
+│      # Only reached if no break happened                    │
+│      # Means we ran ALL max_steps                            │
+│      print("Ran out of steps")                              │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### Why This is Better Than a Flag
+
+```python
+# ❌ Ugly: manual flag
+finished = False
+for step in range(MAX_STEPS):
+    ...
+    if message.tool_calls is None:
+        finished = True
+        break
+if not finished:
+    fallback()
+
+# ✅ Elegant: for-else
+for step in range(MAX_STEPS):
+    ...
+    if message.tool_calls is None:
+        break
+else:
+    fallback()
+```
+
+**No flag, no boolean, no extra variable.**
+
+---
+
+## Chapter 8: Demo — Chained Tool Calling Works
+
+### Query
+
+```
+You: Hey, can you tell me the weather of the city where I live?
+```
+
+### Behind the Scenes
+
+```
+Round 1:
+  LLM reasoning: "User wants weather for 'where I live'. 
+                  I have get_user_city. Let me call that first."
+  Tool call: get_user_city()
+  Result: "Bangalore"
+
+Round 2:
+  LLM reasoning: "Now I know city = Bangalore. 
+                  Call get_city_weather('Bangalore')."
+  Tool call: get_city_weather(city="Bangalore")
+  Result: "Bangalore: ☁ +24°C"
+
+Round 3:
+  LLM: "It's 24°C in Bangalore."  ← final answer, no tool_calls
+  Code: break, print
+```
+
+### Output
+
+```
+Assistant: It's 24°C in Bangalore.
+```
+
+Note: The response is short because the system prompt says "always respond under 10 words."
+
+---
+
+## Chapter 10: Limitations of the Agent Loop (Interview-Ready)
+
+| # | Limitation | Detail |
+|---|-----------|--------|
+| 1 | **Costs time & tokens** | Every round = one API call. Chains multiply cost. History keeps growing. |
+| 2 | **Can run indefinitely** | Fixed with `MAX_STEPS`. |
+| 3 | **Cascade failures** | If Tool 1 returns wrong data, Tool 2 and 3 get garbage → all wrong. Chained dependencies amplify errors. |
+| 4 | **Small models struggle** | Multi-step planning is hard for tiny models (like qwen3:4b). They may call tools in wrong order. |
+| 5 | **Non-deterministic debugging** | LLM output varies — hard to reproduce bugs. Debugging agents is a high-demand skill. |
+| 6 | **Prompt injection** | If a tool reads a web page/email with hidden instructions, the LLM might execute them. Major security concern. |
+
+---
+
+## Chapter 11: Why This is the First Step Toward AI Agents
+
+### The Definition of an AI Agent
+
+> *"An AI agent is an intelligent software system that **perceives its environment**, **makes decisions**, and **takes autonomous actions** to achieve specific goals."*
+
+### What Changed in Our Code
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│              BEFORE (Assistant)                              │
+│                                                              │
+│  User query → LLM → text response → print                   │
+│                                                              │
+│  One-shot. No autonomy. No decisions.                        │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────┐
+│              AFTER (Agent-like)                              │
+│                                                              │
+│  User query →                                              │
+│    LLM decides "call tool A"                                │
+│    → Code runs tool A                                       │
+│    → LLM sees result, decides "call tool B"                 │
+│    → Code runs tool B                                       │
+│    → LLM decides "respond to user"                          │
+│    → Final answer                                            │
+│                                                              │
+│  Autonomous decision-making across multiple steps.           │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### The "Agent Loop" Name
+
+The inner loop (the one we just wrote) is **literally called the Agent Loop**:
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                    THE AGENT LOOP                            │
+│                                                              │
+│           ┌───────────────────────┐                         │
+│           │                       │                         │
+│           ▼                       │                         │
+│    ┌─────────────┐                │                         │
+│    │ LLM thinks  │                │                         │
+│    └──────┬──────┘                │                         │
+│           │                       │                         │
+│           ▼                       │                         │
+│    ┌─────────────┐                │                         │
+│    │ Tool call?  │──no──► Final answer → user              │
+│    └──────┬──────┘                │                         │
+│        yes│                       │                         │
+│           ▼                       │                         │
+│    ┌─────────────┐                │                         │
+│    │ Run tool    │                │                         │
+│    └──────┬──────┘                │                         │
+│           │                       │                         │
+│           ▼                       │                         │
+│    ┌─────────────┐                │                         │
+│    │ Feed result │────────────────┘                         │
+│    │ back to LLM │   (loop back)                           │
+│    └─────────────┘                                          │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+**This loop is the core of every modern agent** (AutoGPT, Claude Code, ChatGPT with tools, LangGraph agents, etc.).
+
+---
+
+## Complete Final Code
+
+```python
+# ============================================================
+# File: assistant.py  (Video 9 final version)
+# ============================================================
+
+import os
+import json
+from openai import OpenAI
+from dotenv import load_dotenv
+
+from tools import tools, function_name_to_function
+
+load_dotenv()
+
+client = OpenAI(
+    base_url=os.getenv("BASE_URL"),
+    api_key=os.getenv("API_KEY")
+)
+
+MODEL = os.getenv("MODEL")
+MAX_STEPS = 5
+FALLBACK = "Sorry, I could not finish this within the step limit."
+
+messages = []
+messages.append({
+    "role": "system",
+    "content": "Act like a very humble agent and respond always under 10 words."
+})
+
+while True:
+    user_input = input("You: ")
+    if user_input.lower() in ["exit", "quit", "bye"]:
+        break
+    
+    messages.append({"role": "user", "content": user_input})
+    
+    message = None
+    for step in range(MAX_STEPS):
+        response = client.chat.completions.create(
+            model=MODEL, messages=messages, tools=tools
+        )
+        message = response.choices[0].message
+        
+        if message.tool_calls is None:
+            break
+        
+        messages.append(message)
+        for tool_call in message.tool_calls:
+            name = tool_call.function.name
+            try:
+                args = json.loads(tool_call.function.arguments or "{}")
+                result = function_name_to_function[name](**args)
+            except Exception as e:
+                result = f"Error while running {name}: {e}"
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": str(result)
+            })
+    else:
+        messages.append({"role": "assistant", "content": FALLBACK})
+        print(f"Assistant: {FALLBACK}")
+        continue
+    
+    messages.append({"role": "assistant", "content": message.content})
+    print(f"Assistant: {message.content}")
+```
+
+---
+
+## Key Takeaways
+
+### 1. Two types of multi-tool queries
+
+| Type | Description | Example |
+|------|-------------|---------|
+| **Parallel** | Tools don't depend on each other → one round | "Weather in Bangalore + time" |
+| **Chained (Sequential)** | Tool N+1 needs Tool N's output | "Weather where I live" |
+
+### 2. The one-line fix that unlocks agents
+
+```python
+while True:                                 # ← tool loop
+    response = ...(tools=tools)
+    if message.tool_calls is None:          # ← exit signal
+        break
+    messages.append(message)
+    for tc in message.tool_calls: run_and_append(tc)
+```
+
+### 3. Safety guards
+
+- `MAX_STEPS` — prevents infinite loops
+- `try/except` around tool calls — sends error to LLM
+- `for … else` — fallback on step exhaustion
+
+### 4. Interview-ready statements
+
+- *"LLMs can issue parallel tool calls in one turn and chained tool calls across turns."*
+- *"The inner while/for loop around the LLM is called the **Agent Loop**."*
+- *"Chained tool calling requires a loop — a single tool-calls check is not enough."*
+- *"Agent loops must be bounded with `MAX_STEPS` and errors must be surfaced to the model."*
+
+### 5. Limitations to mention in an interview
+
+- Cost (time + tokens) grows with each round
+- Cascade failures in chains
+- Small models struggle with multi-step planning
+- Prompt injection via tools that read untrusted input
+
+---
+
+## What's Next (Preview)
+
+The video ends here. Future videos in the playlist are expected to cover:
+
+1. **Modularizing the agent loop** into a helper function
+2. **RAG** — retrieval-augmented generation with vector DBs
+3. **Persistent memory** — saving conversation history to DB
+4. **Context compaction** — summarization for long conversations
+5. **Multi-agent systems** — coordinating agents
+6. **Better tools** — code execution, browser automation, web search
+
+### Preview: Modularization (Suggested Next)
+
+```python
+# Move the chained tool loop into a helper:
+def run_agent_turn(messages, max_steps=5):
+    """Run LLM + tool loop until final answer. Returns (message, ran_out_of_steps)."""
+    message = None
+    for _ in range(max_steps):
+        response = client.chat.completions.create(
+            model=MODEL, messages=messages, tools=tools
+        )
+        message = response.choices[0].message
+        if message.tool_calls is None:
+            return message, False
+        messages.append(message)
+        for tc in message.tool_calls:
+            ...  # run and append
+    return message, True
+
+# Main loop becomes:
+msg, exhausted = run_agent_turn(messages, MAX_STEPS)
+if exhausted:
+    print(FALLBACK)
+else:
+    print(msg.content)
+```
+
+---
+
+## Why This Video Matters
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                                                              │
+│  Videos 1–8:  Building a chatbot with tools                 │
+│                                                              │
+│  Video 9:     The LOOP that makes it an AGENT               │
+│                                                              │
+│  That inner while/for loop around the LLM is not a          │
+│  detail — it's the entire foundation of agentic AI.         │
+│  Every framework (LangGraph, CrewAI, AutoGen, Claude SDK)   │
+│  implements exactly this loop under the hood.               │
+│                                                              │
+│  You just wrote one from scratch.                           │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 10. Make your AI Agent Look Cool | Refactoring | Debug Logging (42:59)
+
 summaries advanced ai tutorial transcript in details along with useful code examples and diagrams
 
 

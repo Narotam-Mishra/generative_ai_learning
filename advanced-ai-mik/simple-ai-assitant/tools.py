@@ -11,6 +11,8 @@ from dotenv import load_dotenv
 
 load_dotenv(override=True)
 
+def get_user_city():
+    return "Bangalore"
 
 def get_current_time():
     """Return the current local date and time."""
@@ -169,6 +171,14 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_user_city",
+            "description": "Returns the city where the user lives. Use this when user says 'my city', 'where I live' or 'my location' without naming the city.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
 ]
 
 FUNCTION_NAME_TO_FUNCTION_MAP = {
@@ -177,4 +187,5 @@ FUNCTION_NAME_TO_FUNCTION_MAP = {
     "calculate": calculate,
     "convert_temperature": convert_temperature,
     "get_text_statistics": get_text_statistics,
+    "get_user_city": get_user_city,
 }
