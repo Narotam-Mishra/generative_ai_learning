@@ -4,10 +4,12 @@ import ast
 import operator
 import os
 import re
+import json
+import requests
 from datetime import datetime
 
-import requests
 from dotenv import load_dotenv
+from utilities.utilities import log
 
 load_dotenv(override=True)
 
@@ -189,3 +191,19 @@ FUNCTION_NAME_TO_FUNCTION_MAP = {
     "get_text_statistics": get_text_statistics,
     "get_user_city": get_user_city,
 }
+
+def run_tool(tool_call):
+    func_name = tool_call.function.name
+    func_args = {}
+    
+    try:
+        func_args = json.loads(tool_call.function.arguments or "{}")
+        log(f"🔧 {func_name}({func_args})")
+        fn = FUNCTION_NAME_TO_FUNCTION_MAP[func_name]
+        result = fn(**func_args)
+    
+    except Exception as e:
+        result = f"Error while running {func_name} : {e}"
+    
+    log(f"   → {result}")
+    return str(result)

@@ -6228,6 +6228,1158 @@ else:
 
 ## 10. Make your AI Agent Look Cool | Refactoring | Debug Logging (42:59)
 
+## Overview
+
+This video has **no new AI features**. Instead, it hardens the existing agent code with three small bug fixes, a **debug logging system** (using `.env` + colored terminal output), and **modularization** (moving tool-execution logic into `tools.py`). The motivation: as we move toward real AI agents, the codebase must stay clean, debuggable, and industry-grade.
+
+---
+
+## Chapter 2: Recap of Video 9
+
+### What We Built So Far
+
+| Feature | Video |
+|---------|-------|
+| Basic single-call assistant | 3 |
+| Chat loop | 4 |
+| Memory (conversation history) | 5 |
+| System prompt (behavior control) | 6 |
+| Tool calling | 7 |
+| Tool with parameters (weather API) | 8 |
+| Chained tool calling + Agent Loop + MAX_STEPS + try/except | 9 |
+
+### Current State: The Agent Loop
+
+```python
+while True:                                            # outer chat loop
+    user_input = input("You: ")
+    if user_input.lower() in ["exit", "quit", "bye"]:
+        break
+    messages.append({"role": "user", "content": user_input})
+
+    for step in range(MAX_STEPS):                      # agent loop
+        response = client.chat.completions.create(
+            model=MODEL, messages=messages, tools=tools
+        )
+        message = response.choices[0].message
+        if message.tool_calls is None:
+            break
+        messages.append(message)
+        for tool_call in message.tool_calls:
+            try:
+                args = json.loads(tool_call.function.arguments or "{}")
+                result = function_name_to_function[tool_call.function.name](**args)
+            except Exception as e:
+                result = f"Error: {e}"
+            messages.append({
+                "role": "tool", "tool_call_id": tool_call.id, "content": str(result)
+            })
+    else:
+        print(FALLBACK); continue
+
+    messages.append({"role": "assistant", "content": message.content})
+    print(f"Assistant: {message.content}")
+```
+
+**Problem:** The code is getting long. Before adding more features (RAG, agents, etc.), we need to refactor.
+
+---
+
+## Chapter 3: Three Small but Critical Fixes
+
+### Fix 1: Missing `required` in Tool Schema
+
+**The bug:** `get_city_weather` needs a `city` parameter — but we never told the LLM it's mandatory!
+
+```python
+# ❌ BEFORE (Video 8)
+{
+    "type": "function",
+    "function": {
+        "name": "get_city_weather",
+        "description": "Returns current and live weather of a given city.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "description": "City to get weather for."}
+            }
+            # ← no "required" field! LLM doesn't know city is mandatory
+        }
+    }
+}
+```
+
+**Consequence:** If the user asks "What's the weather?" (no city), the LLM might call `get_city_weather()` with empty args → Python raises `TypeError` → crash.
+
+```python
+# ✅ AFTER
+{
+    "type": "function",
+    "function": {
+        "name": "get_city_weather",
+        "description": "Returns current and live weather of a given city.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "description": "City to get weather for."}
+            },
+            "required": ["city"]     # ← NEW
+        }
+    }
+}
+```
+
+### The `required` Field Diagram
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│              TOOL SCHEMA WITH "required"                     │
+│                                                               │
+│  "parameters": {                                              │
+│    "type": "object",                                          │
+│    "properties": {                                            │
+│      "city": {                                                │
+│        "type": "string",                                      │
+│        "description": "City to get weather for."              │
+│      },                                                       │
+│      "unit": { "type": "string" }   ← hypothetical 2nd param │
+│    },                                                         │
+│                                                               │
+│    "required": ["city"]   ◄── list of MANDATORY param names  │
+│  }                                                            │
+│                                                               │
+│  → LLM now knows: "I cannot call this tool without `city`"   │
+│  → LLM will ask the user for the city instead of crashing    │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### ⚠️ Important Caveat: Schema is a Hint, Not a Guarantee
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  "Whatever tool description / schema we give to the model    │
+│   is a HINT to the model, NOT a guarantee that the model     │
+│   will follow it."                                            │
+│                                                               │
+│  Small models (qwen3:4b, etc.) often skip some instructions  │
+│  Larger models are more reliable                              │
+│                                                               │
+│  Rule: NEVER rely 100% on the LLM. Always add your own       │
+│  checks (validation, try/except, fallbacks).                  │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Fix 2: Missing `raise_for_status()` in Weather API
+
+**The bug:** We call `requests.get(...)` and immediately return `.text` — but don't check if the HTTP response is actually successful.
+
+```python
+# ❌ BEFORE
+def get_city_weather(city: str) -> str:
+    url = f"https://wttr.in/{city}?format=3"
+    response = requests.get(url, timeout=10)
+    return response.text              # ← Returns error HTML as if it were weather!
+```
+
+**What `raise_for_status()` does:**
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    response.raise_for_status()                │
+│                                                               │
+│  ✅ Status 2xx (success) → does nothing, returns normally    │
+│  ❌ Status 4xx (client error) → raises HTTPError             │
+│  ❌ Status 5xx (server error) → raises HTTPError             │
+│                                                               │
+│  → The HTTPError is caught by the agent loop's `try/except`  │
+│  → The error message is sent to the LLM as a tool result     │
+│  → The LLM can decide how to respond to the user             │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+```python
+# ✅ AFTER
+def get_city_weather(city: str) -> str:
+    url = f"https://wttr.in/{city}?format=3"
+    response = requests.get(url, timeout=10)
+    response.raise_for_status()       # ← NEW: raise on 4xx/5xx
+    return response.text
+```
+
+**Where does the exception get caught?** The agent loop's `try/except` (from Video 9). So the error message flows to the LLM as a tool result:
+
+```
+Tool result: "Error while running get_city_weather: 500 Server Error"
+  ↓
+LLM sees this and can reply: "Sorry, the weather service is down."
+```
+
+### Fix 3: Handle `None` Content When Printing
+
+**The bug:** When the LLM calls a tool, `message.content` is `None`. Concatenating `None` with a string raises `TypeError`.
+
+```python
+# ❌ BEFORE
+messages.append({"role": "assistant", "content": message.content})
+print(f"Assistant: {message.content}")    # If None → TypeError: can only concatenate str (not "NoneType") to str
+```
+
+**When does `content` become `None`?**
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│              WHEN message.content == None                    │
+│                                                               │
+│  LLM response with tool_calls:                                │
+│  {                                                            │
+│    "role": "assistant",                                       │
+│    "content": None,          ◄── null in JSON                 │
+│    "tool_calls": [...]                                        │
+│  }                                                            │
+│                                                               │
+│  Python SDK maps `null` to `None`.                            │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+```python
+# ✅ AFTER: use `or` to fall back to empty string
+messages.append({
+    "role": "assistant",
+    "content": message.content or ""
+})
+print(f"Assistant: {message.content or ''}")
+```
+
+**Python trick:** `x or default` returns `default` if `x` is falsy (None, "", 0, []).
+
+---
+
+## Chapter 4: Demo — After the Three Fixes
+
+The instructor runs the code and confirms all three fixes work. Now the code is slightly safer, but the bigger problem is **debugging**: when an issue arises, we have no visibility into what happened inside the agent loop.
+
+---
+
+## Chapter 5: Why Debugging Matters
+
+### The Rule
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                                                               │
+│  "Whenever I want to debug my code, it should be doable      │
+│   with a MINIMAL number of changes."                          │
+│                                                               │
+│  ❌ NOT: run around the code sprinkling print() everywhere   │
+│  ✅ YES: set one flag, get full visibility                    │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### The Best Practice: A Debug Mode
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    DEBUG MODE FLAG                            │
+│                                                               │
+│  DEBUG=true     → print all debug logs                       │
+│  DEBUG=false    → print no logs (clean output)               │
+│                                                               │
+│  Where to store: `.env` file                                  │
+│  → Toggle via one line change                                 │
+│  → No source code edits needed                                │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Adding `DEBUG` to `.env`
+
+```bash
+# .env
+BASE_URL=http://127.0.0.1:11434/v1
+API_KEY=dummy-key
+MODEL=qwen3:4b
+DEBUG=true
+```
+
+### Reading `DEBUG` in Code
+
+**Important:** `load_dotenv()` loads env vars as **strings**. So `os.getenv("DEBUG")` returns `"true"` or `"false"`, not Python booleans.
+
+```python
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# Correct check — compares strings
+if os.getenv("DEBUG") == "true":
+    print("debug log here")
+```
+
+---
+
+## Chapter 6: Logging — My Preferences
+
+The instructor shares their **personal preferences** (not industry standard) for debug logs:
+
+| Preference | Detail |
+|------------|--------|
+| **Clear & concise** | Short, meaningful messages |
+| **Short & meaningful** | No giant dumps |
+| **Colored** (optional) | Different color from normal output |
+| **Single `log()` method** | One function responsible for printing |
+| **Standard `logging` library** | Preferred in real code (video uses `print` for simplicity) |
+| **Log at failure points** | Tool calls, LLM responses, exceptions |
+| **Separate file** | Put logs in `utils/utils.py` |
+
+### What to Log (Video's Choice)
+
+| # | Log | Why |
+|---|-----|-----|
+| 1 | **What & how many tools** the model requested | See LLM's decision |
+| 2 | **Tool name + arguments** | Verify call correctness |
+| 3 | **Result from tool** | Verify tool ran correctly |
+| 4 | **Step number** | See where in the agent loop we are |
+
+### Where to Log in Agent Loop
+
+```
+┌────────────────────────────────────────────────────────────┐
+│  for step in range(MAX_STEPS):                             │
+│      response = llm(...)                                   │
+│      message = response.choices[0].message                 │
+│                                                            │
+│      📝 LOG: "Step {step+1}, model requested N tool_calls" │
+│                                                            │
+│      if message.tool_calls is None:                        │
+│          break                                             │
+│                                                            │
+│      for tool_call in message.tool_calls:                  │
+│          📝 LOG: "Calling {name}({args})"                  │
+│          result = run_tool(tool_call)                      │
+│          📝 LOG: "  → result: {result}"                    │
+│          messages.append({role: "tool", ...})              │
+└────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Chapter 7: Coloring Logs — ANSI Escape Codes
+
+### What Are ANSI Escape Codes?
+
+Special character sequences that a terminal interprets as commands (not text).
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                                                               │
+│  Escape sequence:   \033  or  \x1b                            │
+│  Meaning:           "next characters are a command"           │
+│                                                               │
+│  Command format:    ESC [ <code> m                            │
+│  Examples:                                                    │
+│    \033[91m  → RED text                                        │
+│    \033[90m  → GRAY / dark text                                │
+│    \033[0m   → RESET (end of color)                           │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Format: Start Command → Text → End Command
+
+```
+\033[90m    Hello World    \033[0m
+   │            │              │
+   │            │              └── end color
+   │            └── the text (prints gray)
+   └── start gray
+```
+
+### ⚠️ The End Command Is Mandatory
+
+If you don't close the color code, **everything printed afterward** stays in that color. The video calls this out:
+
+> *"The command should end as well, else all text after it will be impacted."*
+
+### Testing in a Raw Terminal
+
+```python
+# Normal white
+print("Hello")
+
+# Gray text
+print("\033[90mHello\033[0m")
+
+# Red text
+print("\033[91mHello\033[0m")
+
+# Back to normal white after the reset
+print("Normal again")
+```
+
+### Mini ANSI Code Reference
+
+| Code | Effect |
+|------|--------|
+| `\033[0m` | Reset (end) |
+| `\033[90m` | Gray (dark) |
+| `\033[91m` | Red |
+| `\033[92m` | Green |
+| `\033[93m` | Yellow |
+| `\033[94m` | Blue |
+| `\033[95m` | Magenta |
+| `\033[96m` | Cyan |
+
+### Abstracting the Escape Codes
+
+```python
+COLOR_START = "\033[90m"
+COLOR_END   = "\033[0m"
+
+print(f"{COLOR_START}  [DEBUG] message{COLOR_END}")
+```
+
+---
+
+## Chapter 8: Implementing the Debug Log System
+
+### Step 1: Create the Folder Structure
+
+```
+project/
+├── simple_ai_assistant.py
+├── tools.py
+├── .env
+└── utils/                ← NEW
+    └── utils.py          ← NEW (log helper)
+```
+
+### Step 2: Write the Log Helper
+
+```python
+# utils/utils.py
+import os
+
+COLOR_START = "\033[90m"      # gray
+COLOR_END   = "\033[0m"       # reset
+
+
+def log(text: str) -> None:
+    """Prints text only if DEBUG=true in .env, in gray color with indentation."""
+    if os.getenv("DEBUG") == "true":
+        print(f"{COLOR_START}    {text}{COLOR_END}")
+```
+
+**Note:** The four spaces before `{text}` create the indentation that visually separates debug output from normal output (per the instructor's preference).
+
+### Step 3: Import and Use in Main
+
+```python
+from utils.utils import log      # folder.file import function
+
+# Inside agent loop:
+log(f"Step {step + 1}: model requested {len(message.tool_calls)} tool call(s)")
+
+for tool_call in message.tool_calls:
+    name = tool_call.function.name
+    args = tool_call.function.arguments
+    log(f"  Calling {name}({args})")
+    result = run_tool(tool_call)
+    log(f"  → result: {result}")
+```
+
+### Debug Output Sample
+
+```
+You: Hey can you tell me the weather in Seattle?
+
+    Step 1: model requested 1 tool call(s)
+    Calling get_city_weather({"city": "Seattle"})
+    → result: Seattle: ☁ +10°C
+
+Assistant: Seattle: cloudy +10°C.
+```
+
+The indentation + gray color makes debug lines visually distinct from normal chat output.
+
+### Bonus: Emoji/Creativity
+
+The instructor suggests adding emojis to make logs even nicer:
+
+```python
+def log(text):
+    if os.getenv("DEBUG") == "true":
+        print(f"{COLOR_START}    {text}{COLOR_END}")
+
+# Usage with creative labels:
+log(f"👤 User said: ...")
+log(f"🤖 Assistant responded: ...")
+log(f"🔧 Tool {name} called with {args}")
+```
+
+---
+
+## Chapter 9: Demo — Debug Logs in Action
+
+### Query
+
+```
+You: Hi can you tell me the weather in Seattle?
+```
+
+### Output
+
+```
+    Step 1: model requested 1 tool call(s)
+    Calling get_city_weather({"city": "Seattle"})
+    → result: Seattle: ☁ +10°C
+
+Assistant: Seattle: cloudy 10°C.
+```
+
+### Why This Helps
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  Without debug logs:                                         │
+│  ├── Answer was wrong?                                       │
+│  ├── Was it the LLM's reasoning? Or the tool?                │
+│  └── No idea.                                                 │
+│                                                               │
+│  With debug logs:                                            │
+│  ├── See what step we're on                                  │
+│  ├── See which tool the LLM chose                            │
+│  ├── See the exact arguments passed                          │
+│  └── See the exact result returned                           │
+│  → Immediate pinpoint of failures                             │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Chapter 10: Modularizing — Move Tool Execution to `tools.py`
+
+### The Problem
+
+The `for tool_call in message.tool_calls:` loop in `simple_ai_assistant.py` contains **~15 lines of tool-execution logic**. This is too much inline logic in the main agent loop.
+
+### The Fix
+
+Move the tool-execution logic to a `run_tool()` function in `tools.py`.
+
+### Before: Inline Tool Execution
+
+```python
+# simple_ai_assistant.py
+for tool_call in message.tool_calls:
+    function_name = tool_call.function.name
+    arguments_str = tool_call.function.arguments
+    result = None
+    try:
+        arguments = json.loads(arguments_str or "{}")
+        function = function_name_to_function[function_name]
+        log(f"Calling {function_name}({arguments})")
+        result = function(**arguments)
+    except Exception as e:
+        log(f"Error while running {function_name}: {e}")
+        result = f"Error while running {function_name}: {e}"
+    log(f"  → result: {result}")
+    messages.append({
+        "role": "tool",
+        "tool_call_id": tool_call.id,
+        "content": str(result)
+    })
+```
+
+### After: Clean Loop in Assistant
+
+```python
+# simple_ai_assistant.py
+for tool_call in message.tool_calls:
+    result = run_tool(tool_call)
+    messages.append({
+        "role": "tool",
+        "tool_call_id": tool_call.id,
+        "content": str(result)
+    })
+```
+
+### The New `run_tool()` in `tools.py`
+
+```python
+# tools.py (additions)
+
+import json
+from utils.utils import log
+
+
+def run_tool(tool_call):
+    """Runs the tool requested by the LLM and returns its result (or error message)."""
+    function_name = tool_call.function.name
+    arguments_str = tool_call.function.arguments
+    try:
+        arguments = json.loads(arguments_str or "{}")
+        function = function_name_to_function[function_name]
+        log(f"Calling {function_name}({arguments})")
+        result = function(**arguments)
+    except Exception as e:
+        log(f"Error while running {function_name}: {e}")
+        result = f"Error while running {function_name}: {e}"
+    log(f"  → result: {result}")
+    return result
+```
+
+### What `tools.py` Now Contains
+
+```
+┌────────────────────────────────────────────────────────────┐
+│                      tools.py                              │
+│                                                            │
+│  ── Tool functions ──────────────────────────────────      │
+│  def get_current_time(): ...                               │
+│  def get_city_weather(city): ...                           │
+│  def get_user_city(): ...                                  │
+│                                                            │
+│  ── Schema list ─────────────────────────────────────      │
+│  tools = [ {type: "function", function: {...}}, ... ]      │
+│                                                            │
+│  ── Name → function map ─────────────────────────────      │
+│  function_name_to_function = {                             │
+│      "get_current_time": get_current_time,                 │
+│      "get_city_weather": get_city_weather,                 │
+│      "get_user_city":   get_user_city,                     │
+│  }                                                         │
+│                                                            │
+│  ── Execution ──────────────────────────────────────       │
+│  def run_tool(tool_call):                                  │
+│      # parse name, parse args, call, catch errors          │
+│      return result                                         │
+│                                                            │
+└────────────────────────────────────────────────────────────┘
+```
+
+### Remove Unused Import
+
+Since `function_name_to_function` is now used **inside** `tools.py`, the assistant no longer needs to import it:
+
+```python
+# ❌ BEFORE
+from tools import tools, function_name_to_function
+
+# ✅ AFTER
+from tools import tools, run_tool
+```
+
+### The Cleaned-Up Assistant Loop
+
+```python
+while True:
+    user_input = input("You: ")
+    if user_input.lower() in ["exit", "quit", "bye"]:
+        break
+    messages.append({"role": "user", "content": user_input})
+
+    for step in range(MAX_STEPS):
+        response = client.chat.completions.create(
+            model=MODEL, messages=messages, tools=tools
+        )
+        message = response.choices[0].message
+
+        log(f"Step {step + 1}: model requested "
+            f"{len(message.tool_calls) if message.tool_calls else 0} tool call(s)")
+
+        if message.tool_calls is None:
+            break
+
+        messages.append(message)
+        for tool_call in message.tool_calls:
+            result = run_tool(tool_call)
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": str(result)
+            })
+    else:
+        messages.append({"role": "assistant", "content": FALLBACK})
+        print(f"Assistant: {FALLBACK}")
+        continue
+
+    messages.append({"role": "assistant", "content": message.content or ""})
+    print(f"Assistant: {message.content or ''}")
+```
+
+**Result:** The agent loop is now **~8 lines shorter** and reads linearly — one line per conceptual step.
+
+---
+
+## Chapter 11: Import Order Convention (Industry Standard)
+
+### The Problem
+
+```python
+# ❌ Mixed up imports
+import os
+from openai import OpenAI
+from dotenv import load_dotenv
+import json
+from tools import tools, run_tool
+from utils.utils import log
+```
+
+### The Industry Standard: 3 Groups
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                                                              │
+│  1. Standard library imports                                │
+│     (os, json, datetime, typing, ...)                       │
+│                                                              │
+│  2. Third-party imports                                     │
+│     (openai, dotenv, requests, ...)                         │
+│                                                              │
+│  3. Local imports                                           │
+│     (from tools import ..., from utils.utils import ...)    │
+│                                                              │
+│  → Each group separated by a blank line                     │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### Corrected Imports
+
+```python
+# ─── Standard library ───
+import os
+
+# ─── Third-party ───
+from openai import OpenAI
+from dotenv import load_dotenv
+
+# ─── Local ───
+from tools import tools, run_tool
+from utils.utils import log
+```
+
+**Why this matters:** Reviewers scan top-down; consistent grouping makes diffs and code review easier. Most IDEs (VS Code, PyCharm) auto-group on format.
+
+---
+
+## Chapter 12: Final Demo
+
+### Query
+
+```
+You: Hi, can you tell me the weather of Pune?
+```
+
+### Debug Output
+
+```
+    Step 1: model requested 1 tool call(s)
+    Calling get_city_weather({"city": "Pune"})
+    → result: Pune: ☀ +25°C
+
+Assistant: Pune: sunny +25°C.
+```
+
+### Full File Structure After Video 10
+
+```
+project/
+├── simple_ai_assistant.py    ← clean agent loop (~40 lines)
+├── tools.py                  ← all tool definitions + run_tool()
+├── .env                      ← config + DEBUG flag
+└── utils/
+    └── utils.py              ← log() helper
+```
+
+---
+
+## Complete Final Code
+
+### `.env`
+
+```bash
+BASE_URL=http://127.0.0.1:11434/v1
+API_KEY=dummy-key
+MODEL=qwen3:4b
+DEBUG=true
+```
+
+### `utils/utils.py`
+
+```python
+import os
+
+COLOR_START = "\033[90m"
+COLOR_END   = "\033[0m"
+
+
+def log(text: str) -> None:
+    """Prints text only if DEBUG=true, in gray with indentation."""
+    if os.getenv("DEBUG") == "true":
+        print(f"{COLOR_START}    {text}{COLOR_END}")
+```
+
+### `tools.py`
+
+```python
+import json
+from datetime import datetime
+import requests
+
+from utils.utils import log
+
+
+# ─── Tools ──────────────────────────────────────────────
+def get_current_time():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_city_weather(city: str) -> str:
+    url = f"https://wttr.in/{city}?format=3"
+    response = requests.get(url, timeout=10)
+    response.raise_for_status()     # ← Fix 2
+    return response.text
+
+
+def get_user_city():
+    return "Bangalore"
+
+
+# ─── Schema ─────────────────────────────────────────────
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_current_time",
+            "description": "Returns the current date and time as a formatted string.",
+            "parameters": {"type": "object", "properties": {}, "required": []}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_city_weather",
+            "description": "Returns the current and live weather of a given city.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "description": "City to get weather for."}
+                },
+                "required": ["city"]        # ← Fix 1
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_user_city",
+            "description": (
+                "Returns the city where the user lives. Use when the user says "
+                "'my city', 'where I live', 'my location', or 'my home' "
+                "without naming the city."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []}
+        }
+    }
+]
+
+
+# ─── Map ────────────────────────────────────────────────
+function_name_to_function = {
+    "get_current_time": get_current_time,
+    "get_city_weather": get_city_weather,
+    "get_user_city":   get_user_city,
+}
+
+
+# ─── Execution ──────────────────────────────────────────
+def run_tool(tool_call) -> str:
+    """Executes the tool requested by the LLM."""
+    function_name = tool_call.function.name
+    arguments_str = tool_call.function.arguments
+    try:
+        arguments = json.loads(arguments_str or "{}")
+        function = function_name_to_function[function_name]
+        log(f"Calling {function_name}({arguments})")
+        result = function(**arguments)
+    except Exception as e:
+        log(f"Error while running {function_name}: {e}")
+        result = f"Error while running {function_name}: {e}"
+    log(f"  → result: {result}")
+    return result
+```
+
+### `simple_ai_assistant.py`
+
+```python
+# ─── Standard library ───
+import os
+
+# ─── Third-party ───
+from openai import OpenAI
+from dotenv import load_dotenv
+
+# ─── Local ───
+from tools import tools, run_tool
+from utils.utils import log
+
+
+load_dotenv()
+
+client = OpenAI(
+    base_url=os.getenv("BASE_URL"),
+    api_key=os.getenv("API_KEY")
+)
+
+MODEL    = os.getenv("MODEL")
+MAX_STEPS = 5
+FALLBACK  = "Sorry, I could not finish this within the step limit."
+
+messages = [
+    {
+        "role": "system",
+        "content": "Act like a very humble agent and respond always under 10 words."
+    }
+]
+
+while True:
+    user_input = input("You: ")
+    if user_input.lower() in ["exit", "quit", "bye"]:
+        break
+    messages.append({"role": "user", "content": user_input})
+
+    # ─── Agent loop ───
+    for step in range(MAX_STEPS):
+        response = client.chat.completions.create(
+            model=MODEL, messages=messages, tools=tools
+        )
+        message = response.choices[0].message
+
+        log(f"Step {step + 1}: model requested "
+            f"{len(message.tool_calls) if message.tool_calls else 0} tool call(s)")
+
+        if message.tool_calls is None:
+            break
+
+        messages.append(message)
+        for tool_call in message.tool_calls:
+            result = run_tool(tool_call)
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": str(result)
+            })
+    else:
+        messages.append({"role": "assistant", "content": FALLBACK})
+        print(f"Assistant: {FALLBACK}")
+        continue
+
+    messages.append({"role": "assistant", "content": message.content or ""})
+    print(f"Assistant: {message.content or ''}")
+```
+
+---
+
+## Before vs After: Line Count Comparison
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    AGENT LOOP SIZE                            │
+│                                                               │
+│  BEFORE (Video 9):                                            │
+│    for tool_call in message.tool_calls:                       │
+│        function_name = tool_call.function.name                │
+│        arguments_str = tool_call.function.arguments           │
+│        result = None                                          │
+│        try:                                                   │
+│            arguments = json.loads(arguments_str or "{}")      │
+│            function = function_name_to_function[function_name]│
+│            log(f"Calling {function_name}({arguments})")       │
+│            result = function(**arguments)                     │
+│        except Exception as e:                                 │
+│            log(f"Error: {e}")                                 │
+│            result = f"Error: {e}"                             │
+│        log(f"  → result: {result}")                           │
+│        messages.append({...})                                 │
+│                                                               │
+│  ~15 lines inside the loop                                    │
+│                                                               │
+│  AFTER (Video 10):                                            │
+│    for tool_call in message.tool_calls:                       │
+│        result = run_tool(tool_call)                           │
+│        messages.append({...})                                 │
+│                                                               │
+│  3 lines inside the loop                                      │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Key Takeaways
+
+### 1. Three small fixes that matter in production
+
+| Fix | Why |
+|-----|-----|
+| `"required": ["city"]` | LLM won't call tool without city |
+| `raise_for_status()` | API errors surface to LLM instead of silently returning garbage |
+| `content or ""` | Prevents `TypeError` when content is `None` |
+
+### 2. Debug via `.env` flag
+
+```bash
+DEBUG=true    # in .env
+```
+
+```python
+if os.getenv("DEBUG") == "true":
+    # print
+```
+
+**Never** sprinkle `print()` statements. One flag toggles all logs.
+
+### 3. Debug log best practices
+
+- **Clear, concise, meaningful**
+- **Colored** (ANSI escape codes `\033[90m ... \033[0m`)
+- **Single method** `log()`, not scattered prints
+- **Indented** to distinguish from normal output
+- **Only at failure points** (tool calls, errors, exceptions)
+
+### 4. ANSI escape codes
+
+| Code | Effect |
+|------|--------|
+| `\033[90m` | Gray |
+| `\033[91m` | Red |
+| `\033[0m` | Reset |
+
+**Must close the color** (`\033[0m`) or all following text is affected.
+
+### 5. Modularization
+
+- Tool execution logic → `run_tool()` in `tools.py`
+- Logging → `log()` in `utils/utils.py`
+- Main file stays a clean, linear agent loop
+
+### 6. Import order (industry standard)
+
+```
+1. Standard library
+2. Third-party
+3. Local
+```
+
+### 7. Schema is a hint, not a guarantee
+
+> **"Whatever tool description / schema we give to the model is a hint to the model, not a guarantee that the model will follow it."**
+
+Small models (qwen3:4b) may ignore instructions. Never rely 100% on the LLM — always add defensive checks.
+
+---
+
+## Common Errors & Fixes
+
+| Error | Cause | Fix |
+|-------|-------|-----|
+| `TypeError: can only concatenate str (not "NoneType")` | `message.content` is `None` | Use `or ""` |
+| Tool called with empty `city` | Missing `required` in schema | Add `"required": ["city"]` |
+| Weather shows garbage on API error | No `raise_for_status()` | Add it |
+| Logs cluttering normal output | `DEBUG=true` in `.env` | Set to `false` for clean output |
+| Text stays gray after debug log | Missing `\033[0m` (reset) | Always close color |
+| NameError: `function_name_to_function` | Removed from assistant's import | Move lookup into `tools.run_tool()` |
+| Circular import | `tools.py` imports `utils`, `utils` imports `tools` | Keep utilities dependency-free |
+
+---
+
+## What's Next (Preview)
+
+The instructor ends by teasing the next phase:
+
+> *"Ab hum next video mein ab dheere-dheere advanced topic mein ghusne wale hain."*
+> ("Now we'll start diving into advanced topics in the next videos.")
+
+Expected next topics based on the roadmap:
+
+1. **RAG (Retrieval-Augmented Generation)** — external knowledge via vector DBs
+2. **Context compaction / Summarization** — for long conversations (touched on in Video 5)
+3. **Persistent memory** — conversation state saved to disk/database
+4. **Multi-agent systems** — multiple specialized agents collaborating
+5. **Advanced agent frameworks** — LangGraph, CrewAI, or building from scratch
+6. **Observability** — structured logging, tracing (LangSmith-style)
+7. **Prompt injection defenses** — how to safely pass untrusted input into agents
+8. **Deployment** — packaging the agent as an API / web app
+
+### Preview: RAG (Most Likely Next)
+
+```python
+# Very rough sketch of what "add RAG" might look like:
+
+def search_knowledge(query: str) -> str:
+    """Tool: search the vector DB for relevant docs."""
+    results = vector_db.similarity_search(query, k=3)
+    return "\n\n".join(r.page_content for r in results)
+
+# Register the tool:
+tools.append({
+    "type": "function",
+    "function": {
+        "name": "search_knowledge",
+        "description": "Search the knowledge base for relevant information. "
+                       "Use when the user asks about company policies or docs.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query"}
+            },
+            "required": ["query"]
+        }
+    }
+})
+```
+
+RAG turns the tool-calling infrastructure we've built into a **knowledge-augmented agent** — without changing a line of the agent loop itself.
+
+---
+
+## Final Note: Why This Refactor Matters
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                                                               │
+│  As we move into agents (RAG, multi-agent, tools, memory),   │
+│  the codebase grows. Every future feature touches:            │
+│                                                               │
+│  • tools.py        ← new tools                                │
+│  • agent loop      ← new logic                                │
+│  • debug logging   ← new visibility needed                    │
+│                                                               │
+│  If we skip cleanup now:                                      │
+│  ├── Every new tool feels painful                            │
+│  ├── Debugging gets harder                                   │
+│  └── Code review becomes impossible                          │
+│                                                               │
+│  Video 10 is investment: it takes ~40 min now, but saves     │
+│  hours in every future video. That's why industry codebases  │
+│  refactor regularly — it's not slowing down, it's compound    │
+│  speed.                                                       │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 11. Make Your AI Respond Word by Word Like ChatGPT (1:08:33)
+
 summaries advanced ai tutorial transcript in details along with useful code examples and diagrams
 
 
