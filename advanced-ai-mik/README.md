@@ -7380,6 +7380,1134 @@ RAG turns the tool-calling infrastructure we've built into a **knowledge-augment
 
 ## 11. Make Your AI Respond Word by Word Like ChatGPT (1:08:33)
 
+## Overview
+
+This video adds **streaming** to the agent — the feature that makes ChatGPT/Claude feel fast. Instead of waiting for the full response, we print tokens as they're generated. The video covers two major parts:
+1. **Basic streaming** — print text tokens as they arrive
+2. **Streaming + Tool Calls** — the harder part: tool call metadata also arrives in chunks and must be **glued together** across interleaved chunks before the tool can be executed.
+
+---
+
+## Chapter 2: Recap of Video 10
+
+### Agent State Before This Video
+
+| Feature | Status |
+|---------|--------|
+| Chat loop | ✅ |
+| Chained tool calling (Agent Loop) | ✅ |
+| Multiple tools (time, weather, user city) | ✅ |
+| Debug mode + colored logs | ✅ |
+| Modular code (`tools.py`, `utils/utils.py`) | ✅ |
+| Import ordering | ✅ |
+
+**Remaining problem:** The agent prints the response **all at once** after waiting 10+ seconds. This feels slow and unprofessional.
+
+---
+
+## Chapter 3: Why Our Agent Feels Slow
+
+### Demo — Blank Screen Problem
+
+```
+You: Please explain what is Python language.
+[blank screen for 10+ seconds...]
+Assistant: Python is a high-level, general-purpose programming language...
+```
+
+**The user experience:**
+- Press Enter → nothing for many seconds
+- Suddenly full response appears at once
+- Feels like the system is "hanging"
+
+### Comparison with ChatGPT
+
+```
+You: Explain Python language to me.
+[text appears word by word, immediately]
+"Python is..." → "Python is a high-level..." → ... → full response
+```
+
+**ChatGPT feels responsive** because tokens appear as they are generated.
+
+### What ChatGPT & Claude Do Differently
+
+```
+┌───────────────────────────────────────────────────────────────┐
+│         OUR AGENT (current — BAD)                             │
+│                                                                │
+│  User query → LLM generates full response → print whole thing │
+│                  ▲                                             │
+│                  │                                             │
+│           Code is BLOCKED here                                 │
+│           waiting for full response                            │
+│                                                                │
+│  Time to first pixel: 10+ seconds ❌                           │
+│                                                                │
+└───────────────────────────────────────────────────────────────┘
+
+┌───────────────────────────────────────────────────────────────┐
+│         CHATGPT / CLAUDE (GOOD)                                │
+│                                                                │
+│  User query → LLM generates chunk 1 → print chunk 1            │
+│            → LLM generates chunk 2 → print chunk 2             │
+│            → LLM generates chunk 3 → print chunk 3             │
+│            → ...                                               │
+│                                                                │
+│  Time to first pixel: ~1 second ✅                             │
+│                                                                │
+└───────────────────────────────────────────────────────────────┘
+```
+
+### The Root Cause
+
+```python
+# In our current code:
+response = client.chat.completions.create(
+    model=MODEL,
+    messages=messages,
+    tools=tools
+)
+# ⛔ Python BLOCKS here until the LLM finishes generating ALL tokens.
+# Nothing else can run. Screen stays empty.
+
+message = response.choices[0].message
+print(message.content)   # Everything printed at once
+```
+
+**Key insight:** Our code **waits** for the full response. ChatGPT **streams** it.
+
+---
+
+## Chapter 4: What is Streaming?
+
+### Definition
+
+**Streaming** = receiving data in **small chunks** as it's generated, rather than waiting for the complete data before receiving anything.
+
+### Real-World Analogy
+
+| Example | Streaming | Non-Streaming |
+|---------|-----------|---------------|
+| **YouTube** | Video plays while downloading | Wait for 100% download |
+| **Live sports score** | Updates appear in real-time | Wait for match to end |
+| **Netflix** | Buffers just enough to play | Download entire movie first |
+
+### How Streaming Works for LLMs
+
+```
+┌────────────────────────────────────────────────────────────┐
+│              LLM STREAMING FLOW                             │
+│                                                             │
+│  User: "Explain what is data streaming in simple words"     │
+│                                                             │
+│  ┌──────────────────────────────────────────────────────┐  │
+│  │  LLM generates tokens one at a time:                 │  │
+│  │                                                       │  │
+│  │  Token 1: "Data"       → printed immediately          │  │
+│  │  Token 2: " streaming" → printed immediately          │  │
+│  │  Token 3: " is"        → printed immediately          │  │
+│  │  Token 4: " the"       → printed immediately          │  │
+│  │  Token 5: " continuous" → printed immediately         │  │
+│  │  Token 6: " flow"      → printed immediately          │  │
+│  │  Token 7: " of"        → printed immediately          │  │
+│  │  Token 8: " data"      → printed immediately          │  │
+│  │  Token 9: " from"      → printed immediately          │  │
+│  │  Token 10: " a"        → printed immediately          │  │
+│  │  Token 11: " source"   → printed immediately          │  │
+│  │  Token 12: " to"       → printed immediately          │  │
+│  │  Token 13: " the"      → printed immediately          │  │
+│  │  Token 14: " client."  → printed immediately          │  │
+│  │                                                       │  │
+│  │  Result on screen:                                    │  │
+│  │  "Data streaming is the continuous flow of data..."  │  │
+│  │  (appears word-by-word)                               │  │
+│  └──────────────────────────────────────────────────────┘  │
+│                                                             │
+└────────────────────────────────────────────────────────────┘
+```
+
+### Critical Fact: Streaming Does NOT Make the Model Faster
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                                                               │
+│  ⚠️  STREAM DOES NOT MAKE THE MODEL FASTER                    │
+│                                                               │
+│  Total time to generate all tokens = UNCHANGED               │
+│                                                               │
+│  What changes:                                                │
+│  ✅ Time to FIRST token (TTFT) drops dramatically             │
+│  ❌ Total generation time stays the same                      │
+│                                                               │
+│  Human perception: "It feels fast"                           │
+│  Reality: It IS the same speed — you just see progress       │
+│           sooner.                                             │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Chapter 5: TTFT — Time To First Token
+
+### The Metric
+
+```
+┌───────────────────────────────────────────────────────────────┐
+│                    TTFT                                        │
+│                    Time To First Token                         │
+│                                                                │
+│  Definition:                                                   │
+│  "The duration between sending a prompt to the LLM            │
+│   and receiving the FIRST piece of output on the screen."     │
+│                                                                │
+│  ─────────────────────────────────────────────────────────────│
+│                                                                │
+│  Timeline:                                                     │
+│                                                                │
+│  Prompt sent                                                   │
+│      │                                                         │
+│      ▼                                                         │
+│  [wait] → [model computes] → [first token arrives]            │
+│      ▲──────────────────────────────▲                         │
+│      │                              │                         │
+│      └────── TTFT ──────────────────┘                         │
+│                                                                │
+│  ✅ Goal: Minimize TTFT                                        │
+│  ✅ Target: 1–2 seconds (like ChatGPT)                         │
+│                                                                │
+└───────────────────────────────────────────────────────────────┘
+```
+
+### Why TTFT Matters (Google's Definition)
+
+> *"It measures how quickly an AI system transitions from **idle** to **active**, directly shaping the **user's perception** — making the model feel fast and responsive even when the underlying compute speed hasn't changed."*
+
+**Interview insight:** TTFT is a standard term in **AI system design** — commonly discussed in latency-related interviews.
+
+---
+
+## Chapter 6: First Streaming Call
+
+### The One-Line Change: `stream=True`
+
+```python
+# BEFORE (blocking, no streaming)
+response = client.chat.completions.create(
+    model=MODEL,
+    messages=messages,
+    tools=tools
+)
+message = response.choices[0].message       # full message
+print(message.content)
+
+# AFTER (streaming)
+stream = client.chat.completions.create(
+    model=MODEL,
+    messages=messages,
+    tools=tools,
+    stream=True                             # ← NEW
+)
+for chunk in stream:
+    print(chunk.choices[0].delta.content)  # delta, not message
+```
+
+### Response Structure Change
+
+| Non-streaming | Streaming |
+|---------------|-----------|
+| `response.choices[0].message.content` | `chunk.choices[0].delta.content` |
+| One `message` object | Many `chunk` objects, each with a `delta` |
+| Full text returned at once | Small pieces arrive sequentially |
+
+### The Chunk/Deltas Mental Model
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    DELTA MENTAL MODEL                         │
+│                                                               │
+│  Non-streaming:                                               │
+│    message = FULL_MESSAGE                                     │
+│                                                               │
+│  Streaming:                                                   │
+│    "delta" = small change / addition between chunks           │
+│                                                               │
+│  Think of it like:                                            │
+│    delta_1 = "Hello"                                          │
+│    delta_2 = " world"                                         │
+│    delta_3 = "!"                                              │
+│    delta_4 = " How"                                           │
+│    delta_5 = " can"                                           │
+│    delta_6 = " I"                                             │
+│    delta_7 = " help"                                          │
+│    ...                                                        │
+│                                                               │
+│    Sum of all deltas = full message                           │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### The "Pipe" Metaphor
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                   THE PIPE METAPHOR                           │
+│                                                               │
+│  When you set stream=True:                                    │
+│                                                               │
+│  LLM  ────► [pipe] ────► your for-loop                        │
+│              │                                                │
+│              ▼                                                │
+│              chunk 1 arrives → loop iteration 1               │
+│              chunk 2 arrives → loop iteration 2               │
+│              chunk 3 arrives → loop iteration 3               │
+│              ...                                              │
+│                                                               │
+│  The for-loop yields a chunk as soon as it arrives —          │
+│  no waiting for the pipeline to finish.                       │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Streaming Test File
+
+```python
+# File: stream_test.py
+import os
+from openai import OpenAI
+from dotenv import load_dotenv
+
+load_dotenv()
+
+client = OpenAI(
+    base_url=os.getenv("BASE_URL"),
+    api_key=os.getenv("API_KEY")
+)
+
+stream = client.chat.completions.create(
+    model=os.getenv("MODEL"),
+    messages=[{"role": "user", "content": "Explain what an API is in 100 words"}],
+    stream=True
+)
+
+for chunk in stream:
+    print(chunk.choices[0].delta.content, end="", flush=True)
+```
+
+---
+
+## Chapter 7: Print Like a Stream — The Two Parameters
+
+### The `end=""` Parameter
+
+**The bug:** Standard `print()` appends a newline after every call.
+
+```python
+# ❌ WRONG: every chunk on its own line
+for chunk in stream:
+    print(chunk.choices[0].delta.content)
+```
+
+**Output:**
+```
+A
+PI
+ is
+ a
+ set
+ of
+...
+```
+
+**Why:** `print("hello")` is equivalent to `print("hello", end="\n")`. Every chunk prints on a new line because each `print` appends `\n`.
+
+**The fix:**
+```python
+# ✅ CORRECT: chunks print inline
+for chunk in stream:
+    print(chunk.choices[0].delta.content, end="")
+```
+
+**Output:**
+```
+API is a set of rules, protocols, and tools that enables...
+```
+
+**Rule:** `end=""` (empty string) tells `print()` to **not** append the newline.
+
+### The `flush=True` Parameter
+
+**The problem:** Python's `print()` **buffers** output for performance. Text doesn't appear on-screen immediately.
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                   PYTHON OUTPUT BUFFERING                     │
+│                                                               │
+│  By default:                                                  │
+│  print("word1")  → buffered                                    │
+│  print("word2")  → buffered                                    │
+│  print("word3")  → buffered                                    │
+│  ...                                                          │
+│  Program ends    → buffered content flushed all at once       │
+│                                                               │
+│  ↓                                                            │
+│                                                               │
+│  Screen shows: "word1 word2 word3 ..." all at once            │
+│  (No streaming effect!)                                       │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+**Why Python buffers:** Printing to a terminal is slow. Batching prints is faster. So Python accumulates text and flushes in batches.
+
+**The fix:**
+```python
+# ✅ CORRECT: flush immediately
+for chunk in stream:
+    print(chunk.choices[0].delta.content, end="", flush=True)
+```
+
+**What `flush=True` does:** Tell Python: "Don't buffer — write to the screen NOW."
+
+### The Complete Fix
+
+```python
+for chunk in stream:
+    content = chunk.choices[0].delta.content
+    if content:  # skip None (thinking chunks, metadata)
+        print(content, end="", flush=True)
+```
+
+### Debugging the "Blank Prints"
+
+**The bug we discover:**
+
+```
+[blank]
+[blank]
+API is a set of rules...
+[blank]
+[blank]
+```
+
+**Why:** Not every chunk has `delta.content`. Some chunks contain:
+- **Thinking tokens** (qwen3:4b is a thinking model) — `delta.content = None`
+- **Metadata** chunks (role, finish_reason) — `delta.content = None`
+
+When `content = None`, `print(None, end="")` prints `"None"` — which looks like blank/weird text.
+
+**The fix — check before printing:**
+
+```python
+for chunk in stream:
+    content = chunk.choices[0].delta.content
+    if content:                              # ← truthy check
+        print(content, end="", flush=True)
+```
+
+---
+
+## Chapter 8: Tool Calls While Streaming — The Hard Part
+
+### The New Challenge
+
+When we set `stream=True` **and** send tools, **tool call metadata ALSO streams in chunks**.
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│              NON-STREAMING TOOL CALL                          │
+│                                                               │
+│  One response object contains:                                │
+│    {                                                          │
+│      tool_calls: [                                            │
+│        {id: "abc", function: {name: "...", arguments: "..."}} │
+│      ]                                                        │
+│    }                                                          │
+│                                                               │
+│  → Everything arrives in ONE piece. Easy to use.              │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+
+┌──────────────────────────────────────────────────────────────┐
+│              STREAMING TOOL CALL (HARD)                       │
+│                                                               │
+│  Tool metadata arrives in MANY SMALL CHUNKS:                  │
+│                                                               │
+│  Chunk A: tool_calls[0] = {index: 0, id: "abc",               │
+│                             function: {name: "get_", ...}}    │
+│  Chunk B: tool_calls[0] = {index: 0, id: null,                │
+│                             function: {name: null, args: ""}} │
+│  Chunk C: tool_calls[0] = {index: 0, function: {args: "ci"}}  │
+│  Chunk D: tool_calls[0] = {index: 0, function: {args: "ty_"}} │
+│  Chunk E: tool_calls[0] = {index: 0, function: {args: "wea}}  │
+│  Chunk F: tool_calls[0] = {index: 0, function: {args: "ther"}}│
+│  ...                                                          │
+│                                                               │
+│  → Must CONCATENATE all argument chunks to get full string!  │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Chunked Tool Call — Visualized
+
+**Query:** `"What is the weather of Pune?"`
+
+**Chunks arrive as follows** (index 0 = first tool call):
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  Chunk 1:                                                     │
+│    index: 0                                                   │
+│    id: "call_abc"                   ← id arrives once        │
+│    function.name: "get_city_weather"                          │
+│    function.arguments: ""           ← empty still            │
+│                                                               │
+│  Chunk 2:                                                     │
+│    index: 0                                                   │
+│    id: null                         ← id not sent again       │
+│    function.name: null              ← name not sent again    │
+│    function.arguments: "{\"ci"       ← arguments start       │
+│                                                               │
+│  Chunk 3:                                                     │
+│    index: 0                                                   │
+│    function.arguments: "ty\": \"Pune\""}   ← more args       │
+│                                                               │
+│  Chunk 4:                                                     │
+│    index: 0                                                   │
+│    function.arguments: "}"          ← closing brace         │
+│                                                               │
+│  Concatenated arguments: {"city": "Pune"}                     │
+│  ✅ Now valid JSON — we can run the tool                      │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Interleaved Chunks — For Multiple Tool Calls
+
+**Query:** `"What is the weather of Pune AND Delhi?"`
+
+**Chunks can be INTERLEAVED:**
+
+```
+Chunk 1:  index=0, id="call_abc", name="get_city_weather", args=""
+Chunk 2:  index=1, id="call_def", name="get_city_weather", args=""
+Chunk 3:  index=0, args="{\"ci"
+Chunk 4:  index=1, args="{\"ci"
+Chunk 5:  index=0, args="ty\": \"Pune\"}"
+Chunk 6:  index=1, args="ty\": \"Delhi\"}"
+```
+
+**Key insight:** The `index` field identifies **which tool call** each chunk belongs to. This is how we know to group chunks together — even when they're interleaved.
+
+### Chunk Structure Reference
+
+```python
+chunk.choices[0].delta.tool_calls = [
+    {
+        "index": 0,                        # which tool call
+        "id": "call_abc123" or None,       # only on first chunk
+        "function": {
+            "name": "get_city_weather" or None,  # only on first chunk
+            "arguments": "{\"ci" or None         # streamed in pieces
+        }
+    }
+]
+```
+
+| Field | When It Appears | Meaning |
+|-------|-----------------|---------|
+| `index` | **Every chunk** | Groups chunks for the same tool call |
+| `id` | **First chunk only** | Unique tool call ID |
+| `function.name` | **First chunk only** | Tool name |
+| `function.arguments` | **Streamed across chunks** | JSON string built piece-by-piece |
+
+---
+
+## Chapter 9: Gluing Tool Call Chunks Together
+
+### The Approach: Dictionary Keyed by Index
+
+```python
+tool_calls = {}    # index → ToolCall object
+
+for chunk in stream:
+    for tc in chunk.choices[0].delta.tool_calls or []:
+        idx = tc.index
+        
+        # Create fresh entry if not seen yet
+        if idx not in tool_calls:
+            tool_calls[idx] = {
+                "id": None,
+                "name": "",
+                "arguments": ""
+            }
+        
+        # Merge in what's present in this chunk
+        if tc.id:
+            tool_calls[idx]["id"] = tc.id
+        if tc.function.name:
+            tool_calls[idx]["name"] += tc.function.name
+        if tc.function.arguments:
+            tool_calls[idx]["arguments"] += tc.function.arguments
+```
+
+### The Merge Logic — Step by Step
+
+```
+Starting state:  tool_calls = {}
+
+Chunk 1 (index 0, id="call_abc", name="get_city_weather", args=""):
+  tool_calls = {
+    0: {id: "call_abc", name: "get_city_weather", args: ""}
+  }
+
+Chunk 2 (index 1, id="call_def", name="get_city_weather", args=""):
+  tool_calls = {
+    0: {id: "call_abc", name: "get_city_weather", args: ""},
+    1: {id: "call_def", name: "get_city_weather", args: ""}
+  }
+
+Chunk 3 (index 0, args='{"ci'):
+  tool_calls[0].args += '{"ci'
+  → {id: "call_abc", name: "get_city_weather", args: '{"ci'}
+
+Chunk 4 (index 1, args='{"ci'):
+  tool_calls[1].args += '{"ci'
+  → {id: "call_def", name: "get_city_weather", args: '{"ci'}
+
+Chunk 5 (index 0, args='ty": "Pune"}'):
+  tool_calls[0].args += 'ty": "Pune"}'
+  → args = '{"city": "Pune"}'
+
+Chunk 6 (index 1, args='ty": "Delhi"}'):
+  tool_calls[1].args += 'ty": "Delhi"}'
+  → args = '{"city": "Delhi"}'
+
+DONE: Two complete tool calls ready to execute!
+```
+
+### Building the ToolCall Object — Using `SimpleNamespace`
+
+The LLM's non-streaming response gives a `ToolCall` object. We need to **fake** the same shape from our merged data.
+
+**Why?** `run_tool()` expects an object with:
+- `tool_call.id`
+- `tool_call.function.name`
+- `tool_call.function.arguments`
+
+### `types.SimpleNamespace` — Python's Trick
+
+```python
+from types import SimpleNamespace
+
+# Build a simple object with arbitrary attributes
+tool_call = SimpleNamespace(
+    id="call_abc",
+    function=SimpleNamespace(
+        name="get_city_weather",
+        arguments='{"city": "Pune"}'
+    )
+)
+
+# Now these work:
+print(tool_call.id)                    # "call_abc"
+print(tool_call.function.name)         # "get_city_weather"
+print(tool_call.function.arguments)    # '{"city": "Pune"}'
+```
+
+**What `SimpleNamespace` does:** Creates an object where you can set arbitrary attributes on the fly — like a Python dict but with dot-access.
+
+### The Full Gluing Snippet
+
+```python
+from types import SimpleNamespace
+
+tool_calls = {}
+
+for chunk in stream:
+    # Some chunks have no choices — skip them
+    if not chunk.choices:
+        continue
+    
+    delta = chunk.choices[0].delta
+    
+    # Handle text deltas (print immediately)
+    if delta.content:
+        print(delta.content, end="", flush=True)
+    
+    # Handle tool call deltas (accumulate)
+    for tc in delta.tool_calls or []:
+        idx = tc.index
+        if idx not in tool_calls:
+            tool_calls[idx] = {
+                "id": None,
+                "name": "",
+                "arguments": ""
+            }
+        if tc.id:
+            tool_calls[idx]["id"] = tc.id
+        if tc.function and tc.function.name:
+            tool_calls[idx]["name"] += tc.function.name
+        if tc.function and tc.function.arguments:
+            tool_calls[idx]["arguments"] += tc.function.arguments
+
+# After stream finishes — build ToolCall-like objects
+built_tool_calls = []
+for idx in sorted(tool_calls):
+    entry = tool_calls[idx]
+    built_tool_calls.append(
+        SimpleNamespace(
+            id=entry["id"],
+            function=SimpleNamespace(
+                name=entry["name"],
+                arguments=entry["arguments"]
+            )
+        )
+    )
+```
+
+### The `getattr` Style Access to `delta.tool_calls`
+
+Note: `delta.tool_calls` may be `None` (text-only chunks). Use `or []` to handle:
+
+```python
+for tc in delta.tool_calls or []:
+    ...
+```
+
+**Simpler than:**
+```python
+if delta.tool_calls is not None:
+    for tc in delta.tool_calls:
+        ...
+```
+
+---
+
+## Chapter 10: The Full Picture — Streaming + Tool Calls in the Agent
+
+### What the Agent Loop Must Do
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│            STREAMING AGENT LOOP (integration)                 │
+│                                                               │
+│  User input → while stream has chunks:                        │
+│                                                               │
+│    For each chunk:                                            │
+│      ├── If delta.content:                                    │
+│      │     print immediately (end="", flush=True)             │
+│      │                                                        │
+│      └── If delta.tool_calls:                                 │
+│            └── Accumulate into dict by index                  │
+│                                                               │
+│  After stream ends:                                           │
+│    ├── If tool calls accumulated:                             │
+│    │     ├── Convert each to ToolCall-like object             │
+│    │     ├── Run each via run_tool()                          │
+│    │     └── Append results to messages                       │
+│    │                                                          │
+│    └── If text-only response:                                 │
+│          └── Append full text to messages (concatenated)      │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### The "Full Response" Accumulation
+
+**Important:** Even with streaming, we still need the **complete response string** to append to conversation history.
+
+```python
+full_response = ""          # accumulate all text chunks
+
+for chunk in stream:
+    delta = chunk.choices[0].delta if chunk.choices else None
+    if delta and delta.content:
+        print(delta.content, end="", flush=True)
+        full_response += delta.content     # ← accumulate for history
+
+# After stream:
+messages.append({
+    "role": "assistant",
+    "content": full_response           # full text for history
+})
+```
+
+**Why:** The LLM's memory needs the complete text on the next call. History stores one full message, not thousands of tiny deltas.
+
+---
+
+## Full Comparison: Before vs After
+
+| Aspect | Non-Streaming (Video 10) | Streaming (Video 11) |
+|--------|--------------------------|----------------------|
+| API parameter | `stream=False` (default) | `stream=True` |
+| Response type | `ChatCompletion` object | Iterator of `ChatCompletionChunk` |
+| Text access | `response.choices[0].message.content` | `chunk.choices[0].delta.content` |
+| Tool call access | `message.tool_calls` | `chunk.choices[0].delta.tool_calls` |
+| Tool call shape | Complete in one chunk | Split across many chunks (by `index`) |
+| Printing | Full text at once | Word-by-word with `end=""`, `flush=True` |
+| Time to first pixel | 10+ seconds (bad UX) | 1-2 seconds (feels fast) |
+| Total generation time | Same | Same |
+
+---
+
+## Complete Streaming + Tool Call Code
+
+### `stream_tools_test.py`
+
+```python
+# ─── Standard library ───
+import os
+
+# ─── Third-party ───
+from openai import OpenAI
+from dotenv import load_dotenv
+
+# ─── Local ───
+from tools import tools, run_tool
+
+
+load_dotenv()
+
+client = OpenAI(
+    base_url=os.getenv("BASE_URL"),
+    api_key=os.getenv("API_KEY")
+)
+
+MODEL = os.getenv("MODEL")
+
+stream = client.chat.completions.create(
+    model=MODEL,
+    messages=[{
+        "role": "user",
+        "content": "Tell me the weather of Pune and weather of Delhi"
+    }],
+    tools=tools,
+    stream=True
+)
+
+# ─── Accumulate tool calls across chunks ───
+tool_calls_by_index = {}
+
+for chunk in stream:
+    if not chunk.choices:
+        continue
+    
+    delta = chunk.choices[0].delta
+    
+    # ─── Stream text ───
+    if delta.content:
+        print(delta.content, end="", flush=True)
+    
+    # ─── Accumulate tool call chunks ───
+    for tc in delta.tool_calls or []:
+        idx = tc.index
+        
+        if idx not in tool_calls_by_index:
+            tool_calls_by_index[idx] = {
+                "id": None,
+                "name": "",
+                "arguments": ""
+            }
+        
+        entry = tool_calls_by_index[idx]
+        if tc.id:
+            entry["id"] = tc.id
+        if tc.function and tc.function.name:
+            entry["name"] += tc.function.name
+        if tc.function and tc.function.arguments:
+            entry["arguments"] += tc.function.arguments
+
+print()   # newline at end
+
+# ─── Show what we glued together ───
+for idx, entry in tool_calls_by_index.items():
+    print(f"\nTool call #{idx}:")
+    print(f"  id:        {entry['id']}")
+    print(f"  name:      {entry['name']}")
+    print(f"  arguments: {entry['arguments']}")
+```
+
+### Sample Output
+
+```
+[streaming text if any...]
+
+Tool call #0:
+  id:        call_abc123
+  name:      get_city_weather
+  arguments: {"city": "Pune"}
+
+Tool call #1:
+  id:        call_def456
+  name:      get_city_weather
+  arguments: {"city": "Delhi"}
+```
+
+---
+
+## Chapter 11: Full Agent Integration (What's Next)
+
+The video ends mid-explanation at `52:36` — the final integration of streaming into the full agent loop (with `run_tool()`, history appending, and the `MAX_STEPS` safety loop) was being explained. The instructor was in the middle of describing the loop.
+
+### Expected Full-Integration Structure
+
+```python
+# Conceptual (final form for next video or completion):
+
+for step in range(MAX_STEPS):
+    stream = client.chat.completions.create(
+        model=MODEL, messages=messages, tools=tools, stream=True
+    )
+    
+    full_response = ""
+    tool_calls_by_index = {}
+    
+    for chunk in stream:
+        if not chunk.choices:
+            continue
+        delta = chunk.choices[0].delta
+        
+        if delta.content:
+            print(delta.content, end="", flush=True)
+            full_response += delta.content
+        
+        for tc in delta.tool_calls or []:
+            idx = tc.index
+            if idx not in tool_calls_by_index:
+                tool_calls_by_index[idx] = {"id": None, "name": "", "arguments": ""}
+            e = tool_calls_by_index[idx]
+            if tc.id: e["id"] = tc.id
+            if tc.function and tc.function.name: e["name"] += tc.function.name
+            if tc.function and tc.function.arguments: e["arguments"] += tc.function.arguments
+    
+    print()   # newline after streaming
+    
+    # If no tool calls → break (final answer complete)
+    if not tool_calls_by_index:
+        messages.append({"role": "assistant", "content": full_response})
+        break
+    
+    # Build ToolCall-like objects
+    built = [
+        SimpleNamespace(
+            id=e["id"],
+            function=SimpleNamespace(
+                name=e["name"],
+                arguments=e["arguments"]
+            )
+        )
+        for _, e in sorted(tool_calls_by_index.items())
+    ]
+    
+    # Append the assistant's tool-call request to history
+    messages.append({
+        "role": "assistant",
+        "content": None,
+        "tool_calls": built
+    })
+    
+    # Run each tool
+    for tc in built:
+        result = run_tool(tc)
+        messages.append({
+            "role": "tool",
+            "tool_call_id": tc.id,
+            "content": str(result)
+        })
+```
+
+---
+
+## Key Takeaways
+
+### 1. Streaming = perceiving speed
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│  ⚠️  Streaming does NOT make the model faster                │
+│                                                              │
+│  ✅ Streaming DOES improve TTFT (time to first token)        │
+│  ✅ User PERCEIVES the model as fast                         │
+│  ✅ Better UX — no blank screen                              │
+│                                                              │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### 2. The three-line streaming change
+
+```python
+stream = client.chat.completions.create(..., stream=True)
+for chunk in stream:
+    print(chunk.choices[0].delta.content, end="", flush=True)
+```
+
+- `stream=True` — get chunks as generated
+- `end=""` — no newline per chunk
+- `flush=True` — don't buffer; print immediately
+
+### 3. `delta.content` vs `message.content`
+
+| Non-streaming | Streaming |
+|---------------|-----------|
+| `message.content` | `delta.content` |
+| `message.tool_calls` | `delta.tool_calls` |
+| Full content, at once | Piecewise, streaming |
+
+### 4. Guard against `None` chunks
+
+```python
+if delta.content:            # skip if None or empty
+    print(delta.content, end="", flush=True)
+```
+
+- Thinking models produce `content=None` chunks (reasoning)
+- Some chunks have no `choices`
+- Always check before printing
+
+### 5. Tool calls in streaming
+
+```
+Tool calls arrive in CHUNKS.
+Each chunk has:
+  - index      ← which tool call (always present)
+  - id         ← only on first chunk
+  - name       ← only on first chunk
+  - arguments  ← streamed as pieces
+```
+
+**Solution:** Dictionary keyed by `index`, concatenate fields.
+
+### 6. The interleaving problem
+
+When the LLM decides to call **multiple tools**, their chunks may interleave:
+```
+idx=0  → idx=1  → idx=0  → idx=1  → ...
+```
+The `index` field is the only way to group them correctly.
+
+### 7. Rebuild ToolCall objects with `SimpleNamespace`
+
+```python
+from types import SimpleNamespace
+
+tc = SimpleNamespace(
+    id="call_abc",
+    function=SimpleNamespace(
+        name="get_city_weather",
+        arguments='{"city": "Pune"}'
+    )
+)
+```
+
+Now `tc.id`, `tc.function.name`, `tc.function.arguments` work — exactly like the real `ToolCall`.
+
+### 8. TTFT is an interview topic
+
+> **TTFT (Time To First Token):** "The duration between sending a prompt to the LLM and receiving the first piece of output on the screen."
+
+- Measured in AI system design interviews
+- Directly shapes perceived latency
+- Target: 1-2 seconds (like ChatGPT)
+
+---
+
+## Common Errors & Fixes
+
+| Error | Cause | Fix |
+|-------|-------|-----|
+| Every chunk on a new line | `print()` adds `\n` | Use `end=""` |
+| No visible streaming (all prints at end) | Python output buffering | Use `flush=True` |
+| `None` / weird blank prints | Chunks have no `content` | `if delta.content: ...` |
+| `AttributeError: 'ChatCompletionChunk' has no attribute 'message'` | Streaming uses `.delta`, not `.message` | Use `chunk.choices[0].delta.content` |
+| `KeyError: 'function'` or `'arguments'` | Some chunks omit function fields | Guard with `tc.function and tc.function.arguments` |
+| Argument string incomplete when tool called | Only processed one chunk | Accumulate all chunks by `index` |
+| Two tool calls mixed up | Chunks interleaved | Group by `tc.index` in a dict |
+| Agent history shows only last chunk | Appending chunk-by-chunk | Accumulate `full_response += delta.content` |
+
+---
+
+## What's Next (Preview)
+
+The video cuts off at ~52:36 during the explanation of the gluing logic. The next steps will likely include:
+
+1. **Complete the agent loop integration** — wrap streaming + tool gluing in the `for step in range(MAX_STEPS)` loop
+2. **Handle fallback message** — when max steps are exhausted (as in Video 9)
+3. **Test streaming end-to-end** — query `"What's the weather in Pune?"` and see the word-by-word output + tool execution
+4. **Handle text + tool together** — LLMs sometimes emit reasoning text + tool calls in one response
+
+### Preview: Full Streaming Agent (Rough Sketch)
+
+```python
+while True:
+    user_input = input("You: ")
+    if user_input.lower() in ["exit", "quit", "bye"]:
+        break
+    messages.append({"role": "user", "content": user_input})
+    
+    for step in range(MAX_STEPS):
+        stream = client.chat.completions.create(
+            model=MODEL, messages=messages, tools=tools, stream=True
+        )
+        
+        full_response = ""
+        tool_calls_by_index = {}
+        
+        for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            
+            if delta.content:
+                print(delta.content, end="", flush=True)
+                full_response += delta.content
+            
+            for tc in delta.tool_calls or []:
+                # ... gluing logic ...
+                pass
+        
+        print()
+        
+        if not tool_calls_by_index:
+            messages.append({"role": "assistant", "content": full_response})
+            break
+        
+        # Build ToolCall objects and run them
+        # ... ...
+```
+
+---
+
+## Why This Video Matters
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                                                               │
+│  Before Video 11:                                             │
+│  └── Agent works but feels slow — 10+ second blank screen     │
+│                                                               │
+│  After Video 11:                                              │
+│  ├── Agent feels responsive (1-2 second TTFT)                │
+│  ├── Feels like ChatGPT                                       │
+│  └── Tool calls still work — with sophisticated chunk-gluing │
+│                                                               │
+│  Two lessons that matter beyond this playlist:                │
+│  ├── Perceived speed = UX. Not actual speed.                 │
+│  └── Streaming breaks the "everything is one object"          │
+│      assumption — data can arrive in pieces, in any order,    │
+│      and you must reconstruct.                                │
+│                                                               │
+│  Every modern AI product streams. You just built it from      │
+│  scratch — including the hard part (chunked tool calls).      │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 12. Add Streaming to Your AI Agent (22:24)
+
 summaries advanced ai tutorial transcript in details along with useful code examples and diagrams
 
 
