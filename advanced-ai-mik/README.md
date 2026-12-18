@@ -8508,6 +8508,832 @@ while True:
 
 ## 12. Add Streaming to Your AI Agent (22:24)
 
+## Overview
+
+This video does two things:
+1. **Integrates streaming** (learned in Video 11 via two test files) into the **full agent loop** — so the agent now prints responses word-by-word, like ChatGPT.
+2. Adds **graceful `KeyboardInterrupt` handling** — pressing Ctrl+C mid-stream now prints "Stopped by you" instead of crashing with a traceback.
+
+Two new helper functions are introduced: `stream_chat()` and `build_tool_calls_payload()`.
+
+---
+
+## Chapter 2: Recap of Video 11 — Two Test Files
+
+### The Two Streaming Experiments
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  stream_test.py          → CONTENT streaming                 │
+│  ├── stream=True                                              │
+│  ├── for chunk in stream:                                     │
+│  └── print(delta.content, end="", flush=True)                 │
+│                                                               │
+│  stream_tools_test.py    → TOOL CALL chunk gluing             │
+│  ├── stream=True + tools=tools                                │
+│  ├── accumulate chunks by tc.index                            │
+│  ├── concatenate name + arguments                             │
+│  └── build SimpleNamespace objects                            │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+Both files are available in the instructor's GitHub repo under `code_snippets/`. Homework assigned: **integrate both into the agent**.
+
+---
+
+## Chapter 3: Corner Case — The "Assistant:" Label
+
+### The Problem
+
+When streaming, each `delta.content` is a **tiny piece** of the response. Naively printing `"Assistant: "` before each piece looks terrible:
+
+```
+# ❌ BAD output
+Assistant: Python
+Assistant:  is
+Assistant:  a
+Assistant:  high-
+Assistant: level
+Assistant:  language
+...
+```
+
+### The Fix — Boolean Flag
+
+```python
+label_printed = False       # ← flag
+
+for chunk in stream:
+    delta = chunk.choices[0].delta
+    if delta.content:
+        if not label_printed:
+            print("Assistant: ", end="", flush=True)
+            label_printed = True
+        print(delta.content, end="", flush=True)
+
+# After stream ends → newline
+if label_printed:
+    print()
+```
+
+### Visualised
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    LABEL PRINTER FLAG                         │
+│                                                               │
+│  label_printed = False                                        │
+│                                                               │
+│  Chunk 1 → content arrives → flag False → print "Assistant: " │
+│                              → flag = True                    │
+│  Chunk 2 → content arrives → flag True  → skip label         │
+│  Chunk 3 → content arrives → flag True  → skip label         │
+│  ...                                                          │
+│                                                               │
+│  Result: "Assistant: Python is a high-level language..."     │
+│  (label appears ONCE, text streams continuously)              │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Chapter 4: Integrating Streaming Into the Agent
+
+### What Changes
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  BEFORE (Video 10–11) — blocking API call                    │
+│                                                               │
+│  response = client.chat.completions.create(                   │
+│      model=MODEL, messages=messages, tools=tools              │
+│  )                                                            │
+│  message = response.choices[0].message                        │
+│  if message.tool_calls is None:                               │
+│      break                                                    │
+│  messages.append(message)                                     │
+│  for tc in message.tool_calls:                                │
+│      run_tool(tc)                                             │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+
+┌──────────────────────────────────────────────────────────────┐
+│  AFTER (Video 12) — streaming API call                        │
+│                                                               │
+│  full_response, tool_calls = stream_chat(messages)            │
+│                                                               │
+│  if not tool_calls:                                           │
+│      break                                                    │
+│                                                               │
+│  messages.append({                                            │
+│      "role": "assistant",                                     │
+│      "content": full_response,                                │
+│      "tool_calls": build_tool_calls_payload(tool_calls)       │
+│  })                                                           │
+│                                                               │
+│  for tc in tool_calls:                                        │
+│      result = run_tool(tc)                                    │
+│      messages.append({                                        │
+│          "role": "tool",                                      │
+│          "tool_call_id": tc.id,                               │
+│          "content": str(result)                               │
+│      })                                                       │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### The Refactor — Three New Pieces
+
+1. **`stream_chat(messages)`** — runs the API call, streams text, glues tool call chunks, returns `(full_response, tool_calls)`
+2. **`build_tool_calls_payload(tool_calls)`** — converts `SimpleNamespace` tool calls into the **dict format** the OpenAI API expects when appended to `messages`
+3. **Rebuild the assistant message** in the loop — since we no longer have a `message` object, we construct it manually
+
+### Why `build_tool_calls_payload` is Needed
+
+The **API expects `tool_calls` in messages as a list of dicts**, not `SimpleNamespace` objects:
+
+```python
+# What the API wants when we append an assistant message with tool_calls:
+{
+    "role": "assistant",
+    "content": None,
+    "tool_calls": [
+        {
+            "id": "call_abc",
+            "type": "function",
+            "function": {
+                "name": "get_city_weather",
+                "arguments": '{"city": "Pune"}'
+            }
+        },
+        # ... more dicts
+    ]
+}
+```
+
+Our `stream_chat` returns `SimpleNamespace` objects. The `build_tool_calls_payload` helper converts them.
+
+---
+
+## Chapter 5: The `build_tool_calls_payload()` Helper
+
+### Implementation
+
+```python
+def build_tool_calls_payload(tool_calls) -> list:
+    """
+    Converts our collected tool call objects into the
+    dictionary format that the API expects inside
+    an assistant message.
+    """
+    payload = []
+    for tc in tool_calls:
+        payload.append({
+            "id": tc.id,
+            "type": "function",
+            "function": {
+                "name": tc.function.name,
+                "arguments": tc.function.arguments
+            }
+        })
+    return payload
+```
+
+### Flow Diagram
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    CONVERSION FLOW                            │
+│                                                               │
+│  stream_chat() returns:                                       │
+│    tool_calls = [                                             │
+│      SimpleNamespace(                                         │
+│        id="call_abc",                                         │
+│        function=SimpleNamespace(                              │
+│          name="get_city_weather",                             │
+│          arguments='{"city": "Pune"}'                         │
+│        )                                                      │
+│      ),                                                       │
+│      ...                                                      │
+│    ]                                                          │
+│                                                               │
+│           │  build_tool_calls_payload()                       │
+│           ▼                                                   │
+│                                                               │
+│    payload = [                                                │
+│      {                                                        │
+│        "id": "call_abc",                                      │
+│        "type": "function",                                    │
+│        "function": {                                          │
+│          "name": "get_city_weather",                          │
+│          "arguments": '{"city": "Pune"}'                      │
+│        }                                                      │
+│      },                                                       │
+│      ...                                                      │
+│    ]                                                          │
+│                                                               │
+│  → Append to messages as assistant's tool_calls field         │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Chapter 6: `stream_chat()` — The Heart of Integration
+
+### Complete Implementation
+
+```python
+from types import SimpleNamespace
+
+
+def stream_chat(messages) -> tuple:
+    """
+    Runs a streaming LLM call.
+    
+    Returns:
+        (full_response, tool_calls)
+        - full_response: str — accumulated text content
+        - tool_calls: list[SimpleNamespace] — reconstructed tool call objects
+    """
+    stream = client.chat.completions.create(
+        model=MODEL,
+        messages=messages,
+        tools=tools,
+        stream=True
+    )
+    
+    full_response = ""
+    calls = {}                      # index → {id, name, arguments}
+    label_printed = False
+    
+    try:
+        for chunk in stream:
+            if not chunk.choices:
+                continue
+            
+            delta = chunk.choices[0].delta
+            
+            # ─── 1. CONTENT STREAMING ───
+            if delta.content:
+                if not label_printed:
+                    print("Assistant: ", end="", flush=True)
+                    label_printed = True
+                print(delta.content, end="", flush=True)
+                full_response += delta.content
+            
+            # ─── 2. TOOL CALLS STREAMING ───
+            for tool_chunk in delta.tool_calls or []:
+                idx = tool_chunk.index
+                
+                if idx not in calls:
+                    calls[idx] = {
+                        "id": None,
+                        "name": "",
+                        "arguments": ""
+                    }
+                
+                entry = calls[idx]
+                
+                if tool_chunk.id:
+                    entry["id"] = tool_chunk.id
+                if tool_chunk.function and tool_chunk.function.name:
+                    entry["name"] += tool_chunk.function.name
+                if tool_chunk.function and tool_chunk.function.arguments:
+                    entry["arguments"] += tool_chunk.function.arguments
+    
+    except KeyboardInterrupt:
+        # Graceful stop — return whatever we have
+        print("Stopped by you.")
+        return full_response, []
+    
+    # After stream ends → newline
+    if label_printed:
+        print()
+    
+    # Build SimpleNamespace objects from accumulated tool data
+    tool_calls = [
+        SimpleNamespace(
+            id=entry["id"],
+            function=SimpleNamespace(
+                name=entry["name"],
+                arguments=entry["arguments"]
+            )
+        )
+        for _, entry in sorted(calls.items())
+    ]
+    
+    return full_response, tool_calls
+```
+
+### The Two Parts — Clearly Separated
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│            INSIDE stream_chat() — TWO HALVES                  │
+│                                                               │
+│  PART 1: CONTENT STREAMING                                    │
+│  ───────────────────────────────                             │
+│  if delta.content:                                            │
+│      → print (once with label)                                │
+│      → accumulate into full_response                          │
+│                                                               │
+│  PART 2: TOOL CALLS STREAMING                                 │
+│  ───────────────────────────────                             │
+│  for tool_chunk in delta.tool_calls:                          │
+│      → lookup by index                                        │
+│      → accumulate id + name + arguments                       │
+│                                                               │
+│  AFTER STREAM:                                                │
+│  → build SimpleNamespace list                                 │
+│  → return (full_response, tool_calls)                         │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Chapter 7: The Updated Agent Loop
+
+### Complete Refactored Agent Loop
+
+```python
+while True:
+    user_input = input("You: ")
+    if user_input.lower() in ["exit", "quit", "bye"]:
+        break
+    messages.append({"role": "user", "content": user_input})
+    
+    for step in range(MAX_STEPS):
+        # ─── Stream the LLM call ───
+        full_response, tool_calls = stream_chat(messages)
+        
+        # ─── No tool calls → final answer, break ───
+        if not tool_calls:
+            messages.append({
+                "role": "assistant",
+                "content": full_response
+            })
+            break
+        
+        # ─── Tool calls present → append assistant message + run tools ───
+        log(f"Step {step + 1}: model requested {len(tool_calls)} tool call(s)")
+        
+        messages.append({
+            "role": "assistant",
+            "content": full_response,
+            "tool_calls": build_tool_calls_payload(tool_calls)
+        })
+        
+        for tc in tool_calls:
+            result = run_tool(tc)
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "content": str(result)
+            })
+    else:
+        messages.append({"role": "assistant", "content": FALLBACK})
+        print(f"Assistant: {FALLBACK}")
+        continue
+```
+
+### Comparison — What Was Removed vs Added
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                                                               │
+│  REMOVED (no longer needed):                                  │
+│  ├── response = client.chat.completions.create(...)          │
+│  ├── message = response.choices[0].message                   │
+│  ├── if message.tool_calls is None: break                    │
+│  ├── messages.append(message)  ← can't append raw message    │
+│  └── print(f"Assistant: {message.content}")                  │
+│                                                               │
+│  ADDED:                                                       │
+│  ├── full_response, tool_calls = stream_chat(messages)       │
+│  ├── if not tool_calls: break                                │
+│  ├── messages.append({                                       │
+│  │      "role": "assistant",                                 │
+│  │      "content": full_response,                            │
+│  │      "tool_calls": build_tool_calls_payload(tool_calls)   │
+│  │  })                                                        │
+│  └── print happens inside stream_chat (not in loop)          │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Chapter 8: Demo — Streaming Agent
+
+### Query
+
+```
+You: Hey can you explain me about Python programming language?
+```
+
+### Output
+
+```
+Assistant: Python is a high-level, interpreted, general-purpose 
+programming language. It was created by Guido van Rossum and 
+first released in 1991. Python emphasizes code readability...
+```
+
+**The text appears word-by-word** — like ChatGPT/Claude. The `Assistant:` label appears exactly once at the beginning.
+
+### Tool-Call Query
+
+```
+You: What is the weather in Pune?
+```
+
+**Flow:**
+1. `stream_chat()` runs — no text, but tool call chunks arrive
+2. `stream_chat()` glues them into `SimpleNamespace`
+3. Agent loop appends the assistant message + runs tool
+4. Second `stream_chat()` runs — text streams back
+
+**Streaming works identically for tool calls** — the user sees the response stream out after the tool completes.
+
+---
+
+## Chapter 9: KeyboardInterrupt — Graceful Stop
+
+### The Problem
+
+Pressing **Ctrl+C** mid-stream currently produces:
+
+```
+Assistant: Python is a high-lev^C
+Traceback (most recent call last):
+  File "simple_ai_assistant.py", line 52, in <module>
+    for chunk in stream:
+KeyboardInterrupt
+```
+
+**Ugly traceback.** ChatGPT and Claude handle this gracefully — they print "Response stopped" and return to the prompt.
+
+### The Fix
+
+Wrap the `for chunk in stream` loop in **`try/except KeyboardInterrupt`**.
+
+### How `KeyboardInterrupt` Works
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  Ctrl+C in terminal                                           │
+│       │                                                       │
+│       ▼                                                       │
+│  OS sends SIGINT                                              │
+│       │                                                       │
+│       ▼                                                       │
+│  Python raises KeyboardInterrupt exception                    │
+│       │                                                       │
+│       ▼                                                       │
+│  If no try/except → traceback printed, program exits          │
+│  If try/except handles it → continue where you want           │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### The `try/except` Block
+
+```python
+try:
+    for chunk in stream:
+        # ... streaming logic ...
+        pass
+except KeyboardInterrupt:
+    print("Stopped by you.")
+    return full_response, []
+```
+
+**Key detail:** After catching, we **return empty tool_calls** — so the agent loop sees `not tool_calls` and breaks out of the current step cleanly. No half-finished tool calls are dispatched.
+
+### The Full Implementation
+
+```python
+# Inside stream_chat()
+
+full_response = ""
+calls = {}
+label_printed = False
+
+try:
+    for chunk in stream:
+        if not chunk.choices:
+            continue
+        
+        delta = chunk.choices[0].delta
+        
+        if delta.content:
+            if not label_printed:
+                print("Assistant: ", end="", flush=True)
+                label_printed = True
+            print(delta.content, end="", flush=True)
+            full_response += delta.content
+        
+        for tool_chunk in delta.tool_calls or []:
+            # ... tool gluing logic ...
+            pass
+
+except KeyboardInterrupt:
+    print("\nStopped by you.")
+    return full_response, []
+
+if label_printed:
+    print()
+
+# Build tool calls and return
+# ...
+return full_response, tool_calls
+```
+
+### Demo — Ctrl+C Flow
+
+```
+You: Explain me about Python programming language.
+Assistant: Python is a high-level, inter[r^C]
+Stopped by you.
+
+You: _
+```
+
+**Clean. No traceback. Prompt returns.**
+
+### Sidebar: Why Return Empty `tool_calls`?
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  If we returned partial tool_calls (mid-accumulation):        │
+│  ├── Arguments string would be incomplete JSON                │
+│  ├── run_tool() would fail json.loads()                       │
+│  ├── That exception → "Error while running ..."              │
+│  │   sent to LLM as a tool result                            │
+│  └── LLM would try to explain a broken tool call             │
+│                                                               │
+│  Cleaner: return []  → agent loop sees "no tool calls"        │
+│          → breaks out of that step cleanly                    │
+│          → waits for next user input                          │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## The Full `stream_chat` — Clean Version
+
+```python
+from types import SimpleNamespace
+
+
+def stream_chat(messages) -> tuple:
+    """
+    Runs a streaming LLM call.
+    
+    Returns:
+        (full_response, tool_calls)
+    """
+    stream = client.chat.completions.create(
+        model=MODEL,
+        messages=messages,
+        tools=tools,
+        stream=True
+    )
+    
+    full_response = ""
+    calls = {}
+    label_printed = False
+    
+    try:
+        for chunk in stream:
+            if not chunk.choices:
+                continue
+            
+            delta = chunk.choices[0].delta
+            
+            # Content streaming
+            if delta.content:
+                if not label_printed:
+                    print("Assistant: ", end="", flush=True)
+                    label_printed = True
+                print(delta.content, end="", flush=True)
+                full_response += delta.content
+            
+            # Tool call chunk accumulation
+            for tc in delta.tool_calls or []:
+                idx = tc.index
+                if idx not in calls:
+                    calls[idx] = {"id": None, "name": "", "arguments": ""}
+                e = calls[idx]
+                if tc.id:
+                    e["id"] = tc.id
+                if tc.function and tc.function.name:
+                    e["name"] += tc.function.name
+                if tc.function and tc.function.arguments:
+                    e["arguments"] += tc.function.arguments
+    
+    except KeyboardInterrupt:
+        print("\nStopped by you.")
+        return full_response, []
+    
+    if label_printed:
+        print()
+    
+    tool_calls = [
+        SimpleNamespace(
+            id=entry["id"],
+            function=SimpleNamespace(
+                name=entry["name"],
+                arguments=entry["arguments"]
+            )
+        )
+        for _, entry in sorted(calls.items())
+    ]
+    
+    return full_response, tool_calls
+```
+
+---
+
+## Key Takeaways
+
+### 1. Two helpers integrate streaming
+
+| Helper | Purpose |
+|--------|---------|
+| `stream_chat(messages)` | Streams text + glues tool calls; returns `(full_response, tool_calls)` |
+| `build_tool_calls_payload(tool_calls)` | Converts `SimpleNamespace` list → API-compatible dict list |
+
+### 2. The "Assistant: " label flag
+
+```python
+label_printed = False
+if delta.content:
+    if not label_printed:
+        print("Assistant: ", end="", flush=True)
+        label_printed = True
+    print(delta.content, end="", flush=True)
+```
+
+**Why:** Prevents `Assistant: ` being printed once per chunk.
+
+### 3. `messages.append()` needs a dict, not a SimpleNamespace
+
+```python
+# API expects dict format for tool_calls in message history:
+{
+    "role": "assistant",
+    "content": full_response,
+    "tool_calls": [
+        {
+            "id": "call_abc",
+            "type": "function",
+            "function": {
+                "name": "get_city_weather",
+                "arguments": '{"city": "Pune"}'
+            }
+        }
+    ]
+}
+```
+
+That's why `build_tool_calls_payload` exists — to convert from `SimpleNamespace` → dicts.
+
+### 4. `KeyboardInterrupt` is catchable
+
+```python
+try:
+    for chunk in stream:
+        ...
+except KeyboardInterrupt:
+    print("Stopped by you.")
+    return full_response, []
+```
+
+- Ctrl+C → SIGINT → `KeyboardInterrupt`
+- Return `[]` tool calls → agent loop breaks cleanly
+- No traceback, no partial tool dispatch
+
+### 5. "Streaming feels like ChatGPT"
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                                                               │
+│  After Video 12:                                              │
+│                                                               │
+│  Agent = full-featured AI agent                               │
+│  ├── Chat loop                                                │
+│  ├── Memory (history)                                         │
+│  ├── System prompt                                            │
+│  ├── Tool calling (with params)                               │
+│  ├── Chained tool calling (agent loop)                        │
+│  ├── MAX_STEPS safety                                         │
+│  ├── try/except on tools                                      │
+│  ├── Debug mode + colored logs                                │
+│  ├── Modular code                                             │
+│  ├── STREAMING (word-by-word output)                          │
+│  └── Graceful Ctrl+C handling                                 │
+│                                                               │
+│  Matches ChatGPT/Claude UX closely.                           │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Common Errors & Fixes
+
+| Error | Cause | Fix |
+|-------|-------|-----|
+| `Assistant: ` printed before every token | No flag | Use `label_printed` boolean |
+| `TypeError: Object of type SimpleNamespace is not JSON serializable` | Passing namespace to API | Use `build_tool_calls_payload()` |
+| KeyError when accessing `.function` | Some tool_chunk without function | Guard with `tc.function and ...` |
+| Ctrl+C dumps traceback | No exception handling | Wrap stream loop in `try/except KeyboardInterrupt` |
+| No visible streaming | Missing `flush=True` | Always add `flush=True` |
+| Wrong tool call arguments | Only processed one chunk | Accumulate `arguments +=` |
+| `None` printed | Thinking chunks have `content=None` | `if delta.content:` guard |
+| Agent loop breaks early | Returning `tool_calls=None` | Return empty list `[]` on interrupt |
+| `tool_calls` in message rejected by API | Missing `type: "function"` | Include in `build_tool_calls_payload()` |
+
+---
+
+## Closing Notes from the Instructor
+
+> "**Code sab available hai GitHub pe, but har line samajh mein aana chahiye.** Interview mein koi nahi poochega ki code likho — but if asked 'what happens on line 52?' you should be able to explain: yahan pe content streaming ho rahi hai, yahan tool call chunks accumulate ho rahe hain."
+
+Also:
+> "**Ab hamara agent kaafi accha dikh raha hai — bahut saare features aa chuke hain.** Next big step: **RAG.**"
+
+---
+
+## What's Next (Preview)
+
+The instructor confirms the next video will cover **RAG (Retrieval-Augmented Generation)** — the final major piece before full agent capabilities.
+
+### Preview: RAG Overview
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    WHAT RAG ADDS                              │
+│                                                               │
+│  Without RAG:                                                 │
+│  ├── LLM only knows training data                             │
+│  └── "What's our company policy on X?" → "I don't know"       │
+│                                                               │
+│  With RAG:                                                    │
+│  ├── Documents stored in vector DB                            │
+│  ├── Query → embed → retrieve relevant chunks                 │
+│  ├── Feed chunks to LLM as context                            │
+│  └── LLM answers based on YOUR knowledge base                 │
+│                                                               │
+│  We'll likely add:                                            │
+│  ├── search_knowledge(query) tool                             │
+│  ├── Chunking + embedding pipeline                            │
+│  └── Vector DB (probably Chroma, FAISS, or in-memory)         │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Final Reflection — Why This Video Matters
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                                                               │
+│  Video 11 was the technical demo — how streaming works        │
+│  Video 12 was the real thing — integrating it properly         │
+│                                                               │
+│  Details that make UX great:                                  │
+│  ├── Label appears ONCE, not every chunk                      │
+│  ├── Newline after response                                   │
+│  ├── Ctrl+C is graceful (not a crash)                         │
+│  ├── Tool calls work identically to before                    │
+│  └── History still accumulates full response correctly        │
+│                                                               │
+│  This is what separates "working prototype" from              │
+│  "feels like ChatGPT".                                        │
+│                                                               │
+│  Every streaming AI product handles these edge cases:         │
+│  ├── Streaming labels                                         │
+│  ├── Graceful interrupt                                       │
+│  ├── Partial state on interrupt                               │
+│  └── Chunked tool calls                                       │
+│                                                               │
+│  You now have all four in your own agent.                     │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 13. Give Your AI Agent Knowledge Base | RAG Part 1: Embedding (46:34)
+
 summaries advanced ai tutorial transcript in details along with useful code examples and diagrams
 
 
