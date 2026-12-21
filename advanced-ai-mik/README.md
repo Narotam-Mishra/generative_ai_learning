@@ -9334,6 +9334,982 @@ The instructor confirms the next video will cover **RAG (Retrieval-Augmented Gen
 
 ## 13. Give Your AI Agent Knowledge Base | RAG Part 1: Embedding (46:34)
 
+## Overview
+
+This is the **foundational video for RAG** (Retrieval-Augmented Generation). Before building the RAG pipeline, the instructor recaps the AI fundamentals needed: **embeddings**, **semantic search**, **cosine similarity**, and the **embedding model** concept. The video is part theory, part hands-on demo — including downloading `nomic-embed-text` via Ollama and computing embeddings/similarity with Python + NumPy.
+
+**Teaser:** "Next video we'll build the RAG pipeline from scratch and integrate it into our agent."
+
+---
+
+## Chapter 2: Recap — Agent State Before RAG
+
+By Video 12, the agent has:
+
+| Feature | Status |
+|---------|--------|
+| Chat loop | ✅ |
+| Memory (message history) | ✅ |
+| System prompt (behavior) | ✅ |
+| Tool calling (with params) | ✅ |
+| Chained tool calling (Agent Loop) | ✅ |
+| Debug mode + colored logs | ✅ |
+| Streaming responses | ✅ |
+| Graceful Ctrl+C handling | ✅ |
+
+**Prerequisite videos (from the AI Fundamentals playlist):**
+
+1. **Embeddings** — what they are
+2. **Vector DB** — what it is
+3. **RAG definition** — what it is
+
+The instructor asks viewers to watch those 3 short videos (5–10 min each) before proceeding.
+
+---
+
+## Chapter 4: Why RAG?
+
+### The Two Sources Our Agent Currently Has
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    CURRENT SOURCES                            │
+│                                                               │
+│  1. LLM's training data (static, frozen at training time)     │
+│                                                               │
+│  2. Tools we've added (weather, time, user city)              │
+│                                                               │
+│  Both are LIMITED:                                             │
+│  ├── LLM knows nothing about your organization                │
+│  └── Tools only cover predefined queries                      │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### The Problem: Private/Organization Knowledge
+
+**Example:** Build an agent that knows your company's internal data.
+
+- **Leave policy**, **medical policy**, **HR policy**
+- **Hiring processes**, **RCA docs**, **internal wikis**
+- **Product docs**, **customer contracts**, **source code**
+
+**No LLM knows these.** The model is trained on public data.
+
+### The Question: How Would You Solve It?
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                   OPTION 1: RETRAIN THE MODEL                 │
+│                                                               │
+│  Retrain qwen3:4b with all internal company data              │
+│                                                               │
+│  ❌ Costly (GPU-hours, money)                                 │
+│  ❌ Slow (weeks of training)                                  │
+│  ❌ Not feasible for most teams                               │
+│  ❌ Re-training needed whenever docs change                   │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+
+┌──────────────────────────────────────────────────────────────┐
+│                   OPTION 2: RAG (the right answer)            │
+│                                                               │
+│  Keep the model frozen                                        │
+│  Add an external "knowledge base"                             │
+│  Fetch relevant context at query time                         │
+│  Inject it into the prompt                                    │
+│                                                               │
+│  ✅ No retraining                                             │
+│  ✅ Update knowledge base independently                       │
+│  ✅ Cheap                                                    │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### RAG — Core Idea
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                      RAG FLOW                                 │
+│                                                               │
+│  User query: "What is the leave policy of my company?"        │
+│                                                               │
+│  ┌───────────────────────┐                                    │
+│  │  Knowledge Base       │  ← company docs, policies, etc.   │
+│  │  (searchable)         │                                    │
+│  └───────────┬───────────┘                                    │
+│              │                                                │
+│              │  Find most relevant context                    │
+│              ▼                                                │
+│  ┌───────────────────────┐                                    │
+│  │  Relevant Context     │  ← "Leave Policy: 24 days..."      │
+│  └───────────┬───────────┘                                    │
+│              │                                                │
+│              │  Inject into prompt                            │
+│              ▼                                                │
+│  ┌───────────────────────┐                                    │
+│  │  LLM                  │                                    │
+│  └───────────┬───────────┘                                    │
+│              │                                                │
+│              ▼                                                │
+│  Final answer: "According to your company policy, you get     │
+│                 24 days of leave per year..."                 │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+**The magic:** We don't retrain the model. We just give it context.
+
+---
+
+## Chapter 5: Semantic Search — The Core Mechanism
+
+### The Naive Approach (Doesn't Work)
+
+```
+User query: "How many sick leaves are allowed?"
+
+Naive search: exact keyword match on "How many sick leaves are allowed"
+Knowledge base:    probably says "Sick Leave Policy: 12 days/year"
+Result:            NO MATCH (different wording)
+```
+
+### Why Exact Match Fails
+
+**Different ways a user might phrase the same question:**
+
+```
+How many sick leaves are allowed?
+How many sick days are available?
+How many sick days are allowed?
+How many personal days are allowed?
+What is the sick leave policy?
+```
+
+**Same meaning, different words.** Exact string match fails.
+
+### The Fix: Semantic Search
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                   SEMANTIC SEARCH                             │
+│                                                               │
+│  Understand MEANING, not just words                           │
+│                                                               │
+│  Query: "How many sick leaves are allowed?"                   │
+│    ↓                                                          │
+│    meaning: "sick leave count"                                │
+│    ↓                                                          │
+│  Knowledge base search: find docs with similar meaning        │
+│    ↓                                                          │
+│  Match: "Leave Policy — Sick Leave: 12 days annually"         │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Why "sick leave" → "leave policy" Works
+
+```
+semantic_similarity("sick leaves", "leave policy")   → HIGH
+semantic_similarity("sick leaves", "hiring process") → LOW
+```
+
+**Because embeddings capture meaning, not strings.**
+
+---
+
+## Chapter 6: Embeddings Recap
+
+### The Embedding Pipeline
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                                                               │
+│  Input text: "How many sick leaves?"                          │
+│       │                                                       │
+│       ▼                                                       │
+│  Tokenize: ["How", " many", " sick", " leaves", "?"]          │
+│       │                                                       │
+│       ▼                                                       │
+│  Token IDs: [112, 345, 678, 901, 234]                        │
+│       │                                                       │
+│       ▼                                                       │
+│  Per-token embeddings (each a vector)                         │
+│       │                                                       │
+│       ▼                                                       │
+│  POOLING (average / sum / etc.)                              │
+│       │                                                       │
+│       ▼                                                       │
+│  Final embedding: [0.82, 0.10, -0.45, ..., 768 values]       │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### What an Embedding Is
+
+- A **vector** (list of numbers)
+- Typically **hundreds or thousands of dimensions**
+- Example 8-dim: `[0.82, 0.10, 0.14, -0.12, 0.71, ...]`
+- Real models: **768** (nomic-embed-text) or **1536** (OpenAI), etc.
+
+### Key Property: Semantic Similarity
+
+**Similar-meaning words → similar vectors.**
+
+```
+CAR:              [0.82, 0.10, 0.14, ...]
+AUTOMOBILE:       [0.79, 0.14, 0.10, ...]   ← Very similar to CAR ✅
+
+BANANA:           [-0.12, 0.71, -0.45, ...] ← Very different ❌
+```
+
+### Why "car" and "automobile" Are Close
+
+- They **appear in similar contexts** during training
+- "I drive a car" / "I drive an automobile"
+- Models **learn** these relationships
+- Each dimension is a **learned feature**, not human-interpretable
+  - You cannot say "dimension 0 = has_wheels"
+  - The model learns some latent representations
+
+### Embedding Models — Not Chat Models
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│               CHAT MODEL vs EMBEDDING MODEL                   │
+│                                                               │
+│  ┌──────────────────────────┐  ┌──────────────────────────┐  │
+│  │      Chat Model          │  │    Embedding Model       │  │
+│  │    (qwen3:4b, etc.)      │  │  (nomic-embed-text)      │  │
+│  ├──────────────────────────┤  ├──────────────────────────┤  │
+│  │  Task:                   │  │  Task:                   │  │
+│  │  Generate text           │  │  Generate embeddings     │  │
+│  │                          │  │                          │  │
+│  │  Use: chat, answering    │  │  Use: search, similarity │  │
+│  └──────────────────────────┘  └──────────────────────────┘  │
+│                                                               │
+│  Both are "models" but serve different purposes.              │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### We Don't Build Embeddings Ourselves
+
+- We download an **embedding model**
+- It handles: tokenization → token IDs → vector → pooling
+- We just feed it text, get back a vector
+
+---
+
+## Chapter 7–9: Embedding Model — `nomic-embed-text`
+
+### Model Naming Convention
+
+```
+nomic-embed-text:latest
+  │       │     │     │
+  │       │     │     └── Version (latest, or pinned)
+  │       │     └── Architecture (text-based)
+  │       └── Task (embedding)
+  └── Provider/Family (nomic)
+```
+
+**Compare to chat model naming:**
+
+```
+qwen3:4b
+  │    │
+  │    └── Size (4 billion parameters)
+  └── Family (Qwen 3rd generation)
+```
+
+### Why This Model?
+
+- **Free and open-source**
+- **Small** (~274 MB)
+- **768 dimensions** by default
+- Works with Ollama (uses OpenAI-compatible API)
+
+### Download via Ollama
+
+```bash
+# Pull the embedding model (same as any Ollama model)
+ollama pull nomic-embed-text
+
+# Verify
+ollama list
+# NAME                       ID             SIZE
+# qwen3:4b                   abc123...      2.5 GB
+# nomic-embed-text:latest    def456...      274 MB
+```
+
+---
+
+## Chapter 10: Testing the Embedding Model
+
+### The Embedding API
+
+**Analogous to chat API but different endpoint:**
+
+```python
+# Chat API (what we already use):
+response = client.chat.completions.create(
+    model="qwen3:4b",
+    messages=[{"role": "user", "content": "..."}]
+)
+
+# Embedding API (new):
+response = client.embeddings.create(
+    model="nomic-embed-text",
+    input="I am a good person"
+)
+```
+
+### Test File: `test_embedding.py`
+
+```python
+# ─── Standard library ───
+import os
+
+# ─── Third-party ───
+from openai import OpenAI
+from dotenv import load_dotenv
+
+load_dotenv()
+
+client = OpenAI(
+    base_url=os.getenv("BASE_URL"),
+    api_key=os.getenv("API_KEY")
+)
+
+EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
+
+# ─── Single input ───
+response = client.embeddings.create(
+    model=EMBED_MODEL,
+    input="I am a good person"
+)
+
+print(response)
+```
+
+### Response Structure
+
+```
+CreateEmbeddingResponse(
+    data=[
+        Embedding(
+            embedding=[0.0123, -0.0456, 0.0789, ...],  ← 768 numbers
+            index=0,
+            object="embedding"
+        )
+    ],
+    model="nomic-embed-text",
+    object="list",
+    usage=Usage(prompt_tokens=5, total_tokens=5)
+)
+```
+
+**Extract the vector:**
+
+```python
+embedding = response.data[0].embedding
+print(len(embedding))   # → 768
+```
+
+### Multiple Inputs
+
+```python
+response = client.embeddings.create(
+    model=EMBED_MODEL,
+    input=[
+        "I am a good boy",
+        "He is a good coder",
+        "Python is a good language"
+    ]
+)
+
+for i, emb in enumerate(response.data):
+    print(f"Embedding {i}: length={len(emb.embedding)}")
+    print(f"  first 5: {emb.embedding[:5]}")
+```
+
+### Output
+
+```
+Embedding 0: length=768
+  first 5: [0.0123, -0.0456, ...]
+Embedding 1: length=768
+  first 5: [-0.0789, 0.0234, ...]
+Embedding 2: length=768
+  first 5: [0.0567, -0.0112, ...]
+```
+
+**Every embedding has exactly 768 dimensions** (for this model) — regardless of input length.
+
+### Add to `.env`
+
+```bash
+# .env
+BASE_URL=http://127.0.0.1:11434/v1
+API_KEY=dummy-key
+MODEL=qwen3:4b
+DEBUG=true
+EMBED_MODEL=nomic-embed-text
+```
+
+Then fetch via `os.getenv("EMBED_MODEL")`.
+
+---
+
+## Chapter 11: Pooling
+
+### What Pooling Is
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    POOLING                                    │
+│                                                               │
+│  Definition:                                                  │
+│  "Combining multiple token-level embeddings into a single     │
+│   sentence-level embedding."                                  │
+│                                                               │
+│  Pipeline:                                                    │
+│    "I love Python"                                            │
+│      ↓ tokenize                                               │
+│    ["I", " love", " Python"]                                  │
+│      ↓ per-token embeddings                                   │
+│    [vec1, vec2, vec3]    ← 3 × 768-dim vectors                │
+│      ↓ pooling                                                │
+│    [final_vec]           ← 1 × 768-dim vector                 │
+│                                                               │
+│  Common pooling strategies:                                   │
+│  • Mean (average all token embeddings)  ← most common         │
+│  • Sum (add them up)                                          │
+│  • Max (element-wise maximum)                                 │
+│                                                               │
+│  The embedding model handles this internally.                 │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+**Interview tip:** This term may come up in discussions. If you can explain pooling, you understand embeddings well.
+
+---
+
+## Chapter 12–13: Cosine Similarity
+
+### The Question
+
+> Given two embedding vectors, how do we know if they're similar?
+
+**Example:**
+
+- Query embedding: `[0.82, 0.10, 0.14, ...]`
+- Doc 1 embedding: `[0.79, 0.14, 0.10, ...]`
+- Doc 2 embedding: `[-0.12, 0.71, -0.45, ...]`
+
+Which doc is closer to the query?
+
+### The Answer: Cosine Similarity
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                   COSINE SIMILARITY                           │
+│                                                               │
+│  Measures the angle between two vectors.                     │
+│                                                               │
+│  Same direction → similar → score ≈ 1                         │
+│  Perpendicular → unrelated → score ≈ 0                        │
+│  Opposite → opposite meaning → score ≈ -1                     │
+│                                                               │
+│  Formula:                                                     │
+│                                                               │
+│           A · B                                               │
+│  cos(θ) = ──────────────                                      │
+│           |A| × |B|                                           │
+│                                                               │
+│  where:                                                       │
+│    A · B   = dot product (sum of element-wise products)       │
+│    |A|     = magnitude/length of A                            │
+│    |B|     = magnitude/length of B                            │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Vector Length (Magnitude)
+
+Just like in school math:
+
+```
+|V| = √(v₁² + v₂² + v₃² + ... + vₙ²)
+```
+
+**Examples:**
+
+```
+[1, 0]      → length = √(1² + 0²) = 1
+[2, 0]      → length = √(2² + 0²) = 2
+[1, 1]      → length = √(1² + 1²) = √2 ≈ 1.41
+[0, 1]      → length = √(0² + 1²) = 1
+```
+
+### Dot Product
+
+```
+[1, 0] · [2, 0] = (1 × 2) + (0 × 0) = 2
+[1, 1] · [1, -1] = (1 × 1) + (1 × -1) = 0  ← perpendicular!
+```
+
+### Worked Example
+
+```
+A = [1, 0]      |A| = 1
+B = [2, 0]      |B| = 2
+
+A · B = (1×2) + (0×0) = 2
+|A| × |B| = 1 × 2 = 2
+
+cosine_similarity(A, B) = 2 / 2 = 1.0    ← identical direction!
+```
+
+### The Vector Space Diagram
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    VECTOR SPACE                               │
+│                                                               │
+│                    ▲ y                                        │
+│                    │                                          │
+│                    │       B = [2,0]                          │
+│                    │       A = [1,0]                          │
+│                    │   ┌────────→                                │
+│                    │   │       │                              │
+│                    │   │       │                              │
+│                    │   └───────┴───→ x                        │
+│                    │                                          │
+│                    │       C = [0,1]                          │
+│                    │       ▲                                   │
+│                    │       │                                   │
+│                    │       │                                   │
+│                    │       │                                   │
+│                    └───────┴────────                           │
+│                                                               │
+│  A and B → same direction → cosine = 1.0 (similar)            │
+│  A and C → perpendicular → cosine = 0.0 (unrelated)           │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Interpretation Table
+
+| Cosine Value | Meaning |
+|--------------|---------|
+| ≈ 1.0 | Same direction — nearly identical |
+| ≈ 0.5 | Somewhat similar |
+| ≈ 0.0 | Perpendicular — unrelated |
+| ≈ -1.0 | Opposite — very different (rare) |
+
+**Rule of thumb for embeddings:** Similar items typically score **0.7+**. Below that is a gray area.
+
+---
+
+## Chapter 13: NumPy — Simplifying Similarity
+
+### What is NumPy?
+
+- **NumPy** = Numerical Python
+- Open-source Python library for **fast numerical computation**
+- Released ~2005
+- Handles large arrays, matrices, scientific computing
+
+**Install:**
+
+```bash
+pip install numpy
+```
+
+### Dot Product with NumPy
+
+```python
+import numpy as np
+
+a = np.array([1, 0])
+b = np.array([2, 0])
+
+dot = np.dot(a, b)
+print(dot)   # → 2
+```
+
+### Vector Length with NumPy
+
+```python
+import numpy as np
+
+a = np.array([1, 0])
+length = np.linalg.norm(a)
+print(length)   # → 1.0
+
+b = np.array([2, 0])
+length_b = np.linalg.norm(b)
+print(length_b)   # → 2.0
+```
+
+**`np.linalg`** = linear algebra submodule.
+
+### The `cosine_similarity()` Function
+
+```python
+import numpy as np
+
+
+def cosine_similarity(vec_a, vec_b):
+    """Compute cosine similarity between two vectors."""
+    dot = np.dot(vec_a, vec_b)
+    norm_a = np.linalg.norm(vec_a)
+    norm_b = np.linalg.norm(vec_b)
+    return dot / (norm_a * norm_b)
+```
+
+**This is the whole calculation** — 4 lines. NumPy handles the heavy lifting.
+
+---
+
+## Chapter 14: Semantic Search Demo
+
+### Test File: `semantic_search_test.py`
+
+```python
+# ─── Standard library ───
+import os
+
+# ─── Third-party ───
+import numpy as np
+from openai import OpenAI
+from dotenv import load_dotenv
+
+load_dotenv()
+
+client = OpenAI(
+    base_url=os.getenv("BASE_URL"),
+    api_key=os.getenv("API_KEY")
+)
+
+EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
+
+
+# ─── Helpers ───
+def get_embedding(text: str) -> list:
+    """Generate embedding for a single string."""
+    response = client.embeddings.create(
+        model=EMBED_MODEL,
+        input=text
+    )
+    return response.data[0].embedding
+
+
+def cosine_similarity(vec_a, vec_b) -> float:
+    """Compute cosine similarity between two vectors."""
+    dot = np.dot(vec_a, vec_b)
+    norm_a = np.linalg.norm(vec_a)
+    norm_b = np.linalg.norm(vec_b)
+    return dot / (norm_a * norm_b)
+
+
+# ─── Test texts ───
+text1 = "Python is a programming language."
+text2 = "Python is used to write AI related code snippets."
+text3 = "I love eating apples every morning."
+
+# ─── Embeddings ───
+emb1 = get_embedding(text1)
+emb2 = get_embedding(text2)
+emb3 = get_embedding(text3)
+
+# ─── Similarities ───
+sim_1_2 = cosine_similarity(emb1, emb2)
+sim_1_3 = cosine_similarity(emb1, emb3)
+
+# ─── Print (2 decimal places) ───
+print(f"Similarity 1 & 2: {sim_1_2:.2f}")
+print(f"Similarity 1 & 3: {sim_1_3:.2f}")
+```
+
+### Output
+
+```
+Similarity 1 & 2: 0.70
+Similarity 1 & 3: 0.32
+```
+
+### Analysis
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  TEXT 1: "Python is a programming language."                  │
+│  TEXT 2: "Python is used to write AI related code snippets."  │
+│  TEXT 3: "I love eating apples every morning."                │
+│                                                               │
+│  Similarity(1, 2) = 0.70    ← HIGH (both about Python/AI)     │
+│  Similarity(1, 3) = 0.32    ← LOW (unrelated topics)          │
+│                                                               │
+│  ✅ Even though texts 1 and 2 share few exact words,          │
+│     their embeddings capture the shared concept "Python"      │
+│     and score 0.70.                                           │
+│                                                               │
+│  ✅ Text 3 is about apples → completely different meaning     │
+│     → score drops to 0.32.                                    │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Formatting — Two Decimal Places
+
+```python
+# Ugly: 0.70123456789
+print(f"Similarity: {sim_1_2}")
+
+# Clean: 0.70
+print(f"Similarity: {sim_1_2:.2f}")
+```
+
+**`:2f`** = format as float with 2 decimal places.
+
+---
+
+## Full Pipeline Recap: What We Now Understand
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│              THE RAG PIPELINE (conceptual)                    │
+│                                                               │
+│  ┌──────────────────────────────────────────────────────────┐│
+│  │  SETUP (offline, once)                                    ││
+│  │                                                           ││
+│  │  1. Load knowledge base (company docs)                    ││
+│  │  2. Chunk documents into pieces                           ││
+│  │  3. Get embedding for each chunk (embed model)            ││
+│  │  4. Store chunks + embeddings in vector DB                ││
+│  └──────────────────────────────────────────────────────────┘│
+│                                                               │
+│  ┌──────────────────────────────────────────────────────────┐│
+│  │  QUERY TIME (online)                                      ││
+│  │                                                           ││
+│  │  1. User asks: "What is the leave policy?"                ││
+│  │  2. Embed the query (SAME embedding model!)               ││
+│  │  3. Compare with all chunk embeddings (cosine similarity)││
+│  │  4. Retrieve top-K most similar chunks                    ││
+│  │  5. Inject chunks as context into prompt                  ││
+│  │  6. Send prompt + context to LLM                          ││
+│  │  7. LLM generates answer grounded in the context          ││
+│  └──────────────────────────────────────────────────────────┘│
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Critical Limitation: Embedding Model Consistency
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    ⚠️  CRITICAL RULE                          │
+│                                                               │
+│  The embedding model used for:                                │
+│    ✓ Knowledge base chunks                                    │
+│    ✓ User queries                                             │
+│  MUST BE THE SAME MODEL                                       │
+│                                                               │
+│  Why:                                                         │
+│  ├── Different models → different vector spaces               │
+│  ├── Similarity scores become meaningless                     │
+│  └── "car" from model A is NOT comparable to "car" from model B│
+│                                                               │
+│  Consequence of switching models:                             │
+│  ├── Must re-embed the ENTIRE knowledge base                  │
+│  └── Old embeddings become useless                            │
+│                                                               │
+│  This is a fundamental RAG constraint.                        │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+**Implication:** If you plan to upgrade embedding models later, budget time to re-embed your knowledge base.
+
+---
+
+## Key Takeaways
+
+### 1. RAG Solves a Real Problem
+
+- LLMs don't know private/organization data
+- Retraining is too costly/slow
+- RAG: fetch relevant context → inject into prompt → grounded answer
+
+### 2. Semantic Search = Meaning, not Keywords
+
+- "sick leaves" → finds "leave policy" (different words, same meaning)
+- Works via embeddings, not exact matches
+
+### 3. Embeddings Are Vectors of Meaning
+
+- Each token → token ID → vector
+- **Pooling** combines token vectors into one sentence vector
+- `nomic-embed-text`: 768 dimensions
+- Similar meanings → similar vectors
+
+### 4. Cosine Similarity Measures Closeness
+
+```
+cos(θ) = (A · B) / (|A| × |B|)
+```
+
+| Score | Meaning |
+|-------|---------|
+| ≈ 1.0 | Very similar |
+| ≈ 0.7 | Similar (typical threshold) |
+| ≈ 0.0 | Unrelated |
+| < 0 | Opposite |
+
+### 5. NumPy Simplifies Everything
+
+```python
+np.dot(a, b)           # Dot product
+np.linalg.norm(a)      # Vector magnitude
+```
+
+### 6. The API is Analogous to Chat
+
+```python
+# Chat:
+client.chat.completions.create(model=..., messages=[...])
+
+# Embedding:
+client.embeddings.create(model=..., input=...)
+```
+
+### 7. One Embedding Per Input
+
+- `input=["text1", "text2"]` → returns **two** embeddings
+- `input="text1"` → returns **one** embedding
+- Each has the same dimensionality (768 for nomic)
+
+### 8. Different Models for Different Tasks
+
+| Task | Model Type |
+|------|------------|
+| Generate text | Chat model (qwen3:4b) |
+| Generate embeddings | Embedding model (nomic-embed-text) |
+
+### 9. Same Embedding Model for KB and Queries
+
+**Mandatory** — otherwise similarity is meaningless.
+
+---
+
+## Common Errors & Fixes
+
+| Error | Cause | Fix |
+|-------|-------|-----|
+| `ModuleNotFoundError: numpy` | Not installed | `pip install numpy` |
+| `ConnectionError` | Ollama not running | `ollama serve` |
+| `model not found` | Not downloaded | `ollama pull nomic-embed-text` |
+| Wrong vector length | Using different model | Check model name |
+| Similarity score is weird | Vectors from different models | Use same embedding model |
+| `AttributeError: data` | Using response incorrectly | Access `.data[0].embedding` |
+| Long vector printing clutters output | 768 numbers printed | Use `emb[:5]` to see first 5 |
+| Ugly decimal output | Default float formatting | Use `:.2f` |
+
+---
+
+## What's Next (Preview)
+
+**"Next video: we'll build the RAG pipeline from scratch and integrate it into our agent."**
+
+Expected content:
+
+1. **Load** a sample knowledge base (probably company docs / policy files)
+2. **Chunk** documents (by paragraph, sentence, or token count)
+3. **Embed** each chunk
+4. **Store** chunks + embeddings (in-memory list, or simple vector store)
+5. **Query**: embed the user question
+6. **Retrieve**: compute cosine similarity against all chunks, take top-K
+7. **Inject**: add retrieved chunks as context in the prompt
+8. **Generate**: LLM answers using that context
+9. **Integrate** as a tool (e.g., `search_knowledge(query)`) in the existing agent
+
+### Preview: Likely RAG Tool Structure
+
+```python
+# Rough sketch of what next video will likely do:
+
+# Setup (once):
+knowledge_base = []   # list of {text, embedding}
+
+for chunk in chunk_documents():
+    emb = get_embedding(chunk)
+    knowledge_base.append({"text": chunk, "embedding": emb})
+
+
+# Query time:
+def search_knowledge(query: str, top_k: int = 3) -> str:
+    query_emb = get_embedding(query)
+    scores = [
+        (cosine_similarity(query_emb, item["embedding"]), item["text"])
+        for item in knowledge_base
+    ]
+    scores.sort(reverse=True)
+    top_chunks = [text for _, text in scores[:top_k]]
+    return "\n\n".join(top_chunks)
+
+
+# Register as tool:
+tools.append({
+    "type": "function",
+    "function": {
+        "name": "search_knowledge",
+        "description": "Search the internal knowledge base for relevant info.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "The search query"}
+            },
+            "required": ["query"]
+        }
+    }
+})
+```
+
+---
+
+## Final Reflection
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                                                               │
+│  Video 13 = the theory behind RAG                             │
+│                                                               │
+│  You now understand:                                          │
+│  ├── Why RAG is needed (private knowledge, no retraining)    │
+│  ├── What semantic search does                                │
+│  ├── What embeddings are (vectors of meaning)                 │
+│  ├── How to generate embeddings via nomic-embed-text          │
+│  ├── What pooling is                                          │
+│  └── How cosine similarity compares vectors                   │
+│                                                               │
+│  Two things will be applied in the next video:                │
+│  ├── Embedding model → nomic-embed-text (with Ollama)         │
+│  └── NumPy → cosine similarity + argmax                        │
+│                                                               │
+│  Next video: the actual RAG pipeline + agent integration      │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 14. Make Your AI Agent Search Documents | RAG Part 2: Embedding & Searching (58:57)
+
 summaries advanced ai tutorial transcript in details along with useful code examples and diagrams
 
 
