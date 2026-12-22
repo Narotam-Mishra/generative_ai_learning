@@ -10310,6 +10310,1056 @@ tools.append({
 
 ## 14. Make Your AI Agent Search Documents | RAG Part 2: Embedding & Searching (58:57)
 
+## Overview
+
+This video builds the **first complete RAG pipeline**: loading documents → embedding them → searching by similarity. The instructor deliberately builds it **without chunking** first, so the audience can see *why* chunking becomes necessary. By the end, two major limitations are surfaced — setting up Video 15's chunking implementation.
+
+**Key insight:** A single embedding per document is too "blurry" — long documents get compressed into one vector that loses detail.
+
+---
+
+## Chapter 2: Recap of Video 13
+
+### What We Learned Previously
+
+| Concept | Purpose |
+|---------|---------|
+| Embeddings | Vectors of meaning |
+| Semantic search | Find similar meaning, not exact words |
+| Cosine similarity | Compare two vectors numerically |
+| `nomic-embed-text` | Embedding model (768-dim vectors) |
+| NumPy | Vector math (`np.dot`, `np.linalg.norm`) |
+
+**Previously tested:**
+
+```python
+get_embedding("Python is a programming language.")     # → 768-dim vector
+cosine_similarity(emb1, emb2)                          # → 0.70 (similar)
+cosine_similarity(emb1, emb3)                          # → 0.32 (unrelated)
+```
+
+---
+
+## Chapter 3: The RAG Big Picture
+
+### End Goal of RAG
+
+```
+┌───────────────────────────────────────────────────────────────┐
+│                    RAG FLOW (what we're building)              │
+│                                                                │
+│  User Query: "How many maternity leaves are allowed?"          │
+│       │                                                        │
+│       ▼                                                        │
+│  Embed the query → query_vector                                │
+│       │                                                        │
+│       ▼                                                        │
+│  ┌──────────────────────────────────────────┐                 │
+│  │  Knowledge Base (embeddings)             │                 │
+│  │  ├── Doc 1 embedding                     │                 │
+│  │  ├── Doc 2 embedding                     │                 │
+│  │  ├── Doc 3 embedding                     │                 │
+│  │  └── ...                                 │                 │
+│  └──────────────────────────────────────────┘                 │
+│       │                                                        │
+│       │  Cosine similarity search                              │
+│       ▼                                                        │
+│  Top-K most similar docs → fetch their text                    │
+│       │                                                        │
+│       ▼                                                        │
+│  Inject as context into the LLM prompt                         │
+│       │                                                        │
+│       ▼                                                        │
+│  LLM answers using that context                                │
+│                                                                │
+└───────────────────────────────────────────────────────────────┘
+```
+
+### The Chunking Question (Deliberately Deferred)
+
+> "Why do we need to break the document into chunks? I could just embed the entire document as one vector. Let me show you the problem — we'll build without chunking first, then implement chunking."
+
+**The instructor's pedagogical plan:**
+1. Build RAG without chunking (this video)
+2. Show the "blurry embedding" problem
+3. Add chunking in Video 15
+
+---
+
+## Chapter 4: Creating a Fake Knowledge Base
+
+### The Fake Company Documents
+
+The instructor created **7 text files** simulating a company's internal docs:
+
+```
+knowledge_base/
+├── hiring_process.txt      # Interview stages
+├── hr_docs.txt             # HR policies
+├── leave_policy.txt        # All leave types
+├── medical_policy.txt      # Medical coverage
+├── rca_docs.txt            # Root Cause Analysis docs
+├── tech_docs.txt           # Technical documentation
+└── travel_expense.txt      # Travel expense rules
+```
+
+### Sample Document Content
+
+**`leave_policy.txt`** (excerpt):
+
+```
+Leave Policy
+Casual Leave
+Every employee at Zervex Technology gets 12 days of casual leave per year.
+
+Leave Policy
+Earned Leave
+Earned leave accrues at 1.5 days per month...
+
+Leave Policy
+Sick Leave
+Employees get 10 days of sick leave annually...
+
+Maternity Leave
+Female employees are entitled to 26 weeks of paid maternity leave...
+
+Paternity Leave
+Male employees are eligible for 15 days of paid paternity leave...
+
+Applying for Leave
+Submit requests through the HR portal at least 7 days in advance...
+```
+
+### Project Structure
+
+```
+simple_ai_assistant/
+├── simple_ai_assistant.py     # Main agent
+├── tools.py
+├── utils/
+│   └── utils.py
+├── knowledge_base/            ← NEW
+│   ├── hiring_process.txt
+│   ├── hr_docs.txt
+│   ├── leave_policy.txt
+│   ├── medical_policy.txt
+│   ├── rca_docs.txt
+│   ├── tech_docs.txt
+│   └── travel_expense.txt
+└── code_snippets/             # Testing files
+    ├── test_embedding.py
+    ├── semantic_search_test.py
+    └── doc_search.py          ← NEW (this video)
+```
+
+### Add KB Path to `.env`
+
+```bash
+# .env
+BASE_URL=http://127.0.0.1:11434/v1
+API_KEY=dummy-key
+MODEL=qwen3:4b
+DEBUG=true
+EMBED_MODEL=nomic-embed-text
+KB_FOLDER=knowledge_base        # ← NEW
+```
+
+---
+
+## Chapter 5: Loading Documents
+
+### Method: `load_documents(folder_path=KB_FOLDER)`
+
+### Target Data Structure
+
+```python
+documents = [
+    {
+        "source": "hiring_process.txt",
+        "text": "Hiring Process\nStage 1: Resume Screening\n..."
+    },
+    {
+        "source": "hr_docs.txt",
+        "text": "HR Policies\n..."
+    },
+    # ... one entry per file
+]
+```
+
+### The Loading Logic
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    LOADING FLOW                               │
+│                                                               │
+│  1. List all files in the knowledge_base folder               │
+│       │                                                       │
+│       ▼                                                       │
+│  2. For each file (only .txt):                               │
+│       ├── Build full path                                    │
+│       ├── Read content                                       │
+│       └── Append {"source": name, "text": content}           │
+│                                                               │
+│  3. Return documents list                                     │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Complete Code
+
+```python
+import os
+
+
+def load_documents(folder_path: str = None) -> list:
+    """
+    Load all .txt documents from the knowledge base folder.
+    
+    Returns:
+        list[dict]: Each entry has 'source' (filename) and 'text' (full content).
+    """
+    if folder_path is None:
+        folder_path = os.getenv("KB_FOLDER", "knowledge_base")
+    
+    documents = []
+    
+    # List all files in the folder (sorted for consistency)
+    for name in sorted(os.listdir(folder_path)):
+        
+        # Only process .txt files
+        if not name.endswith(".txt"):
+            continue
+        
+        # Full path = current working dir + folder + filename
+        file_path = os.path.join(os.getcwd(), folder_path, name)
+        
+        # Read the file — `with` auto-closes it
+        with open(file_path, "r", encoding="utf-8") as f:
+            text = f.read()
+        
+        documents.append({
+            "source": name,
+            "text": text
+        })
+    
+    return documents
+```
+
+### Python Fundamentals Explained
+
+| Concept | Purpose |
+|---------|---------|
+| `os.listdir(folder)` | List files in a directory |
+| `sorted(...)` | Alphabetical order (nice output) |
+| `os.getcwd()` | Current working directory (where you run `python`) |
+| `os.path.join(a, b, c)` | Cross-platform path building |
+| `with open(...) as f` | Auto-closes file even on errors |
+| `encoding="utf-8"` | Standard byte→char mapping (see below) |
+
+### Why `encoding="utf-8"` Matters
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                 THE ENCODING PROBLEM                          │
+│                                                               │
+│  Computers store text as BYTES (0s and 1s).                   │
+│  To display, bytes must be mapped to characters.              │
+│                                                               │
+│  Different systems → different mappings:                      │
+│  ├── Windows may map a byte to "₹"                            │
+│  └── Linux/Mac may map the SAME byte to something else        │
+│                                                               │
+│  UTF-8 = universal standard book: "this byte = this char"     │
+│                                                               │
+│  With encoding="utf-8":                                       │
+│  ✅ Works identically on Windows, macOS, Linux               │
+│  ✅ Emojis, ₹, non-English chars handled correctly            │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+**Interview tip:** Always use UTF-8 explicitly for text files.
+
+### Why `with open()` — Not `open()` + `close()`
+
+```python
+# ❌ Bad: forgets to close on exception
+f = open(path, "r")
+text = f.read()
+f.close()   # ← may never run if read() raises
+
+# ✅ Good: always closes
+with open(path, "r", encoding="utf-8") as f:
+    text = f.read()
+# File is closed here, even if read() raises
+```
+
+---
+
+## Chapter 6: Adding Embeddings to Documents
+
+### Step 2 of the Pipeline
+
+After `load_documents`, each document is:
+
+```python
+{"source": "leave_policy.txt", "text": "..."}  ← no vector yet
+```
+
+We need to add the embedding:
+
+```python
+{"source": "...", "text": "...", "vector": [0.12, -0.03, ...]}
+```
+
+### Method: `add_embeddings(documents)`
+
+```python
+def add_embeddings(documents: list) -> list:
+    """
+    Add an embedding vector to each document entry.
+    
+    Returns:
+        Updated documents list with 'vector' field added.
+    """
+    for doc in documents:
+        # Embed the text, store as vector
+        doc["vector"] = get_embedding(doc["text"])
+    return documents
+```
+
+### Complete Pipeline So Far
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                DOCUMENT → EMBEDDED DOCUMENT                   │
+│                                                               │
+│  Before:                                                      │
+│  {                                                            │
+│    "source": "leave_policy.txt",                              │
+│    "text":   "Leave Policy\nCasual Leave\n..."                │
+│  }                                                            │
+│                                                               │
+│         add_embeddings()                                      │
+│         │                                                     │
+│         ▼                                                     │
+│  After:                                                       │
+│  {                                                            │
+│    "source": "leave_policy.txt",                              │
+│    "text":   "Leave Policy\nCasual Leave\n...",               │
+│    "vector": [0.024, -0.011, 0.083, ...]   ← 768 numbers      │
+│  }                                                            │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+**Time cost:** Each document requires **one API call** to `nomic-embed-text`. For 7 docs, that's 7 calls. For 1000 docs, that's 1000 calls — a real production concern (set up Problem 2).
+
+---
+
+## Chapter 7: Building the Search Function
+
+### The Search Algorithm
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    SEARCH FLOW                                │
+│                                                               │
+│  Input: user_query, documents, k=3                            │
+│       │                                                       │
+│       ▼                                                       │
+│  1. Embed the user query → query_vector                       │
+│       │                                                       │
+│       ▼                                                       │
+│  2. For each doc in documents:                                │
+│       ├── score = cosine_similarity(query_vector, doc.vector) │
+│       └── append {score, source, text, size} to results       │
+│       │                                                       │
+│       ▼                                                       │
+│  3. Sort results by score (descending)                        │
+│       │                                                       │
+│       ▼                                                       │
+│  4. Return top-k                                              │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Complete Code
+
+```python
+def search(user_query: str, documents: list, k: int = 3) -> list:
+    """
+    Find top-k documents most similar to the user query.
+    
+    Args:
+        user_query: The user's question
+        documents: List of {source, text, vector} dicts
+        k: Number of top results to return
+    
+    Returns:
+        List of {score, source, text, size} sorted by score desc
+    """
+    # 1. Embed the query
+    query_vector = get_embedding(user_query)
+    
+    # 2. Score each document
+    results = []
+    for doc in documents:
+        score = cosine_similarity(query_vector, doc["vector"])
+        results.append({
+            "score":  score,
+            "source": doc["source"],
+            "text":   doc["text"],
+            "size":   len(doc["text"])   # character count
+        })
+    
+    # 3. Sort by score (highest first)
+    results.sort(key=lambda record: record["score"], reverse=True)
+    
+    # 4. Return top-k
+    return results[:k]
+```
+
+### Custom Sort — The Lambda
+
+```python
+results.sort(key=lambda record: record["score"], reverse=True)
+#           │    │                   │          │
+#           │    │                   │          └── Descending (highest first)
+#           │    │                   └── Sort by score field
+#           │    └── For each record, get its score
+#           └── Provide custom key function
+```
+
+**Why not just `results.sort()`?** Each record is a dict — Python doesn't know which field to sort by. The `lambda` tells it.
+
+**Why `reverse=True`?** Python sorts ascending by default. We want highest score first.
+
+**Why `[:k]`?** List slicing — take first `k` elements.
+
+---
+
+## Chapter 8: Testing — The Pipeline Works
+
+### `test()` Method
+
+```python
+def test(user_query: str, documents: list, k: int = 3):
+    """Print the top-k matches for a query."""
+    print(f"User Query: {user_query}\n")
+    
+    results = search(user_query, documents, k=k)
+    
+    for record in results:
+        print(f"Score: {record['score']:.2f}")
+        print(f"Source: {record['source']}")
+        print(f"Size: {record['size']} characters")
+        print("-" * 40)
+
+
+# ─── Main test script ───
+if __name__ == "__main__":
+    # 1. Load documents from knowledge_base
+    documents = load_documents()
+    
+    # 2. Add embeddings
+    documents = add_embeddings(documents)
+    
+    print(f"We have embedded {len(documents)} documents.\n")
+    
+    # 3. Run test query
+    user_query = "How many days I will get for maternity leave?"
+    test(user_query, documents, k=3)
+```
+
+### Output
+
+```
+We have embedded 7 documents.
+
+User Query: How many days I will get for maternity leave?
+
+Score: 0.74
+Source: leave_policy.txt
+Size: 913 characters
+----------------------------------------
+Score: 0.58
+Source: medical_policy.txt
+Size: 542 characters
+----------------------------------------
+Score: 0.52
+Source: travel_expense.txt
+Size: 478 characters
+----------------------------------------
+```
+
+### Why These Results Are Correct
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                   MATCH ANALYSIS                              │
+│                                                               │
+│  Query: "How many days for maternity leave?"                  │
+│                                                               │
+│  1. leave_policy.txt (score 0.74) ← TOP MATCH ✅              │
+│     └── Contains "Maternity Leave: 26 weeks"                  │
+│                                                               │
+│  2. medical_policy.txt (score 0.58) ← REASONABLE              │
+│     └── Contains maternity coverage details                   │
+│                                                               │
+│  3. travel_expense.txt (score 0.52) ← WEAK                    │
+│     └── Unrelated (but score not zero — imperfect model)      │
+│                                                               │
+│  ✅ The top result is the correct document                    │
+│  ✅ Semantic search works despite different wording           │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### The Embedding Model Recall
+
+**Important reminder from the instructor:**
+- Don't forget `ollama serve` — embeddings need the server
+- The same embedding model must be used for both docs and queries
+
+---
+
+## Chapter 9: Problem 1 — One Embedding Per Document is Blurry
+
+### The Problem
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                 THE BLURRY EMBEDDING PROBLEM                  │
+│                                                               │
+│  A single file can contain MANY topics:                       │
+│  ┌────────────────────────────────────────────────────────┐  │
+│  │  leave_policy.txt                                       │  │
+│  │  - Casual Leave: 12 days                                │  │
+│  │  - Earned Leave: 1.5 days/month                         │  │
+│  │  - Sick Leave: 10 days                                  │  │
+│  │  - Maternity Leave: 26 weeks                            │  │
+│  │  - Paternity Leave: 15 days                             │  │
+│  │  - Leave Application Process                            │  │
+│  └────────────────────────────────────────────────────────┘  │
+│                                                               │
+│  ONE embedding for ALL of this → very blurry!                 │
+│                                                               │
+│  The 768-dim vector tries to capture:                         │
+│    • casual leave                                             │
+│    • earned leave                                             │
+│    • sick leave                                               │
+│    • maternity leave                                          │
+│    • paternity leave                                          │
+│    • application process                                      │
+│                                                               │
+│  → Result: A "compressed" vector that loses precision         │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Real Production Impact
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                                                               │
+│  What if a document has 1,000,000 pages?                      │
+│  └── Embedding is ultra-blurry, nearly useless                │
+│                                                               │
+│  What if a document mixes many topics?                        │
+│  └── Query about ONE topic → mediocre match on the whole doc  │
+│                                                               │
+│  What if we need SPECIFIC information?                        │
+│  └── "Which exact line says maternity leave is 26 weeks?"     │
+│      └── Single embedding can't pinpoint the line             │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### The Fix: Chunking (Next Video)
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                   CHUNKING SOLUTION                           │
+│                                                               │
+│  Split leave_policy.txt into chunks:                          │
+│                                                               │
+│  Chunk 1: "Casual Leave: 12 days..."     → embedding_1        │
+│  Chunk 2: "Earned Leave: 1.5 days..."    → embedding_2        │
+│  Chunk 3: "Sick Leave: 10 days..."       → embedding_3        │
+│  Chunk 4: "Maternity: 26 weeks..."       → embedding_4        │
+│  Chunk 5: "Paternity: 15 days..."        → embedding_5        │
+│                                                               │
+│  Query: "How many maternity days?"                            │
+│  └── Similarity with embedding_4 = HIGH ✅                    │
+│  └── Similarity with embedding_3 = LOW                        │
+│  └── Exact, precise match!                                    │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+**The instructor marks this clearly as a flaw to fix — the next video will implement chunking.**
+
+---
+
+## Chapter 10: Problem 2 — Re-Embedding on Every Restart
+
+### The Problem
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│            RE-EMBEDDING ON EVERY RESTART                      │
+│                                                               │
+│  Every time the script runs:                                  │
+│  1. load_documents()       → reads 7 files                    │
+│  2. add_embeddings()       → 7 API calls to embedding model   │
+│                                                               │
+│  Run again next day:                                          │
+│  1. load_documents()       → reads 7 files again              │
+│  2. add_embeddings()       → 7 MORE API calls                 │
+│                                                               │
+│  Scale problem:                                               │
+│  If KB has 1,000 files:                                       │
+│  └── 1,000 API calls every startup                            │
+│  └── Minutes of wasted time                                   │
+│  └── Unnecessary API cost (if using paid models)              │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### The Fix (Preview of Next Video)
+
+The instructor begins explaining the fix at the transcript cutoff (~50:10):
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│         SOLUTION: PERSIST EMBEDDINGS TO DISK                  │
+│                                                               │
+│  Option 1: Save embeddings to a JSON file                     │
+│  └── On startup, load from JSON if exists                     │
+│      (else compute and save)                                  │
+│                                                               │
+│  Option 2: Save to a database                                 │
+│  └── SQLite, PostgreSQL, or a vector DB (Chroma, FAISS)       │
+│                                                               │
+│  ✅ Compute once                                                │
+│  ✅ Reuse forever (until docs change)                          │
+│  ✅ Fast startup                                               │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Vector Databases (Mentioned Concept)
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  A vector DB does:                                            │
+│  ├── Store embeddings                                         │
+│  ├── Query "top-k nearest" super fast (no manual cosine)      │
+│  └── Scale to millions of vectors                             │
+│                                                               │
+│  Examples:                                                    │
+│  ├── ChromaDB (simple, local)                                 │
+│  ├── FAISS (Facebook, fast, local)                            │
+│  ├── Pinecone (cloud, paid)                                   │
+│  └── Weaviate, Qdrant, Milvus, ...                            │
+│                                                               │
+│  Current code uses a plain Python list — fine for 7 docs      │
+│  but not for production                                       │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Full Architecture Diagram
+
+```
+┌────────────────────────────────────────────────────────────────────┐
+│                    RAG PIPELINE (Video 14)                          │
+│                                                                     │
+│  ┌──────────────────────────────────────────────────────────────┐  │
+│  │                   OFFLINE (setup, once)                       │  │
+│  │                                                               │  │
+│  │  knowledge_base/*.txt                                         │  │
+│  │         │                                                     │  │
+│  │         ▼                                                     │  │
+│  │  load_documents(folder)                                       │  │
+│  │  └── [ {source, text}, ... ]                                  │  │
+│  │         │                                                     │  │
+│  │         ▼                                                     │  │
+│  │  add_embeddings(documents)                                    │  │
+│  │  └── for each doc: doc["vector"] = get_embedding(doc["text"]) │  │
+│  │         │                                                     │  │
+│  │         ▼                                                     │  │
+│  │  documents = [                                                │  │
+│  │    {source, text, vector},                                    │  │
+│  │    ...                                                        │  │
+│  │  ]                                                            │  │
+│  │                                                               │  │
+│  └──────────────────────────────────────────────────────────────┘  │
+│                                                                     │
+│  ┌──────────────────────────────────────────────────────────────┐  │
+│  │                   ONLINE (query time)                         │  │
+│  │                                                               │  │
+│  │  user_query = "How many days for maternity leave?"            │  │
+│  │         │                                                     │  │
+│  │         ▼                                                     │  │
+│  │  search(user_query, documents, k=3)                           │  │
+│  │  ├── query_vector = get_embedding(user_query)                 │  │
+│  │  ├── for each doc: score = cosine_similarity(qv, doc.vector)  │  │
+│  │  ├── sort results descending by score                         │  │
+│  │  └── return top-k                                             │  │
+│  │         │                                                     │  │
+│  │         ▼                                                     │  │
+│  │  results = [                                                  │  │
+│  │    {score, source, text, size}, ...                           │  │
+│  │  ]                                                            │  │
+│  │                                                               │  │
+│  │  (Next video: feed top results as context to LLM)             │  │
+│  │                                                               │  │
+│  └──────────────────────────────────────────────────────────────┘  │
+│                                                                     │
+│  ┌──────────────────────────────────────────────────────────────┐  │
+│  │  EXTERNAL DEPENDENCIES                                        │  │
+│  │  ├── Ollama server (localhost:11434)                          │  │
+│  │  │     └── nomic-embed-text:latest                            │  │
+│  │  └── NumPy (for cosine_similarity)                            │  │
+│  └──────────────────────────────────────────────────────────────┘  │
+│                                                                     │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Complete Code (All In One File)
+
+```python
+# ============================================================
+# File: doc_search.py
+# Purpose: RAG pipeline — load docs, embed, semantic search
+# ============================================================
+
+# ─── Standard library ───
+import os
+
+# ─── Third-party ───
+import numpy as np
+from openai import OpenAI
+from dotenv import load_dotenv
+
+# ─── Load env ───
+load_dotenv()
+
+# ─── Client ───
+client = OpenAI(
+    base_url=os.getenv("BASE_URL"),
+    api_key=os.getenv("API_KEY")
+)
+
+EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
+KB_FOLDER   = os.getenv("KB_FOLDER", "knowledge_base")
+
+
+# ============================================================
+# Helper methods
+# ============================================================
+
+def get_embedding(text: str) -> list:
+    """Generate embedding for a single string."""
+    response = client.embeddings.create(
+        model=EMBED_MODEL,
+        input=text
+    )
+    return response.data[0].embedding
+
+
+def cosine_similarity(vec_a, vec_b) -> float:
+    """Compute cosine similarity between two vectors."""
+    dot = np.dot(vec_a, vec_b)
+    norm_a = np.linalg.norm(vec_a)
+    norm_b = np.linalg.norm(vec_b)
+    return dot / (norm_a * norm_b)
+
+
+# ============================================================
+# Pipeline methods
+# ============================================================
+
+def load_documents(folder_path: str = None) -> list:
+    """Load all .txt files from the knowledge base folder."""
+    if folder_path is None:
+        folder_path = KB_FOLDER
+    
+    documents = []
+    for name in sorted(os.listdir(folder_path)):
+        if not name.endswith(".txt"):
+            continue
+        file_path = os.path.join(os.getcwd(), folder_path, name)
+        with open(file_path, "r", encoding="utf-8") as f:
+            text = f.read()
+        documents.append({
+            "source": name,
+            "text": text
+        })
+    return documents
+
+
+def add_embeddings(documents: list) -> list:
+    """Attach embedding vector to each document."""
+    for doc in documents:
+        doc["vector"] = get_embedding(doc["text"])
+    return documents
+
+
+def search(user_query: str, documents: list, k: int = 3) -> list:
+    """Find top-k most similar documents for a query."""
+    query_vector = get_embedding(user_query)
+    
+    results = []
+    for doc in documents:
+        score = cosine_similarity(query_vector, doc["vector"])
+        results.append({
+            "score":  score,
+            "source": doc["source"],
+            "text":   doc["text"],
+            "size":   len(doc["text"])
+        })
+    
+    results.sort(key=lambda r: r["score"], reverse=True)
+    return results[:k]
+
+
+def test(user_query: str, documents: list, k: int = 3):
+    """Print the top-k matches for a query."""
+    print(f"User Query: {user_query}\n")
+    results = search(user_query, documents, k=k)
+    for record in results:
+        print(f"Score:  {record['score']:.2f}")
+        print(f"Source: {record['source']}")
+        print(f"Size:   {record['size']} characters")
+        print("-" * 40)
+
+
+# ============================================================
+# Main
+# ============================================================
+
+if __name__ == "__main__":
+    documents = load_documents()
+    documents = add_embeddings(documents)
+    print(f"We have embedded {len(documents)} documents.\n")
+    
+    query = "How many days I will get for maternity leave?"
+    test(query, documents, k=3)
+```
+
+---
+
+## Key Takeaways
+
+### 1. RAG Pipeline Steps (Video 14 scope)
+
+```
+1. Load documents   → load_documents()
+2. Embed documents  → add_embeddings()
+3. Embed query      → inside search()
+4. Cosine similarity → inside search()
+5. Sort + return top-k → inside search()
+```
+
+**Missing (Video 15):** chunking, injection into LLM prompt, persistence.
+
+### 2. Document Structure Evolution
+
+| Stage | Fields |
+|-------|--------|
+| After `load_documents()` | `source`, `text` |
+| After `add_embeddings()` | `source`, `text`, `vector` |
+
+### 3. The `:2f` Formatting
+
+```python
+f"{record['score']:.2f}"   # 0.7412345 → "0.74"
+```
+
+### 4. Custom Sort with Lambda
+
+```python
+results.sort(key=lambda r: r["score"], reverse=True)
+```
+
+**Must-provide key:** Python cannot sort dicts by field without a `key` function.
+
+### 5. UTF-8 is Mandatory
+
+```python
+with open(path, "r", encoding="utf-8") as f:
+```
+
+**Without it:** ₹, emojis, non-English chars break across OS.
+
+### 6. `with open()` Auto-Closes
+
+```python
+with open(path, "r") as f:
+    text = f.read()
+# File closed here, even on exception
+```
+
+### 7. `os.listdir()` + `os.getcwd()` + `os.path.join()`
+
+```python
+os.listdir(KB_FOLDER)                      # ["hiring_process.txt", ...]
+os.path.join(os.getcwd(), KB_FOLDER, name) # full path
+```
+
+### 8. Two Major Limitations (to Fix Next)
+
+| # | Problem | Why It Matters |
+|---|---------|---------------|
+| **1** | One embedding per doc = blurry | Long docs lose precision; chunking needed |
+| **2** | Re-embed on every restart | 1000 docs = 1000 API calls each startup; need persistence |
+
+### 9. Chunking Preview
+
+```
+Long document → many chunks → many embeddings
+             → query matches the RIGHT chunk (precise)
+```
+
+**This is what Video 15 will implement.**
+
+### 10. Vector DB Preview
+
+The instructor references future integration with proper vector databases (Chroma, FAISS, etc.) instead of the current `list`-based search.
+
+---
+
+## Common Errors & Fixes
+
+| Error | Cause | Fix |
+|-------|-------|-----|
+| `FileNotFoundError` | Wrong KB folder path | Check `.env` `KB_FOLDER` value |
+| `UnicodeDecodeError` | Missing encoding | Add `encoding="utf-8"` |
+| `ConnectionError` | Ollama not running | `ollama serve` |
+| Similarity all zero/nan | Query not embedded | Check `get_embedding()` call |
+| Sort produces wrong order | Missing `reverse=True` | Add `reverse=True` |
+| "Score" field missing | Appended wrong keys | Check `results.append({...})` field names |
+| Only non-txt files processed | Missing filter | Ensure `if not name.endswith(".txt"): continue` |
+| Very slow on large KB | Re-embedding every startup | Persist embeddings (Problem 2 fix) |
+
+---
+
+## What's Next (Preview of Video 15)
+
+The instructor ends by signaling two big fixes coming next:
+
+### Fix 1: Chunking
+
+```python
+# Sketch of what next video will do:
+
+def chunk_document(text: str, chunk_size: int = 500) -> list:
+    """Split a document into overlapping chunks."""
+    chunks = []
+    for i in range(0, len(text), chunk_size):
+        chunks.append(text[i:i + chunk_size])
+    return chunks
+
+
+# Instead of one embedding per document:
+documents = load_documents()
+all_chunks = []
+for doc in documents:
+    for i, chunk in enumerate(chunk_document(doc["text"])):
+        all_chunks.append({
+            "source": f"{doc['source']}#chunk_{i}",
+            "text": chunk,
+            "vector": get_embedding(chunk)   # embed each chunk
+        })
+```
+
+### Fix 2: Persistence
+
+```python
+# Sketch of what next video will do:
+
+# Save embeddings to JSON (or a vector DB)
+def save_embeddings(documents, path="embeddings.json"):
+    with open(path, "w") as f:
+        json.dump(documents, f)
+
+
+def load_embeddings(path="embeddings.json"):
+    with open(path) as f:
+        return json.load(f)
+
+
+# On startup:
+if os.path.exists("embeddings.json"):
+    documents = load_embeddings()          # instant startup
+else:
+    documents = add_embeddings(load_documents())
+    save_embeddings(documents)
+```
+
+### Fix 3: Feed Context to LLM
+
+```python
+# Final RAG loop (next video):
+results = search(user_query, documents, k=3)
+context = "\n\n".join(r["text"] for r in results)
+
+prompt = f"""Answer the question using only the context below.
+
+Context:
+{context}
+
+Question: {user_query}
+"""
+response = client.chat.completions.create(
+    model="qwen3:4b",
+    messages=[{"role": "user", "content": prompt}]
+)
+```
+
+---
+
+## Final Reflection
+
+```
+┌───────────────────────────────────────────────────────────────┐
+│                                                                │
+│  Video 14 milestones:                                          │
+│  ✅ Full RAG pipeline working (load → embed → search)          │
+│  ✅ Semantic search demo confirms correctness                  │
+│  ✅ Problem 1 identified: blurry single-doc embeddings         │
+│  ✅ Problem 2 identified: re-embedding on every restart        │
+│                                                                │
+│  You now have a working RAG prototype:                         │
+│  ├── 7 documents loaded                                        │
+│  ├── All embedded via nomic-embed-text                         │
+│  ├── Query "maternity leave" → correct doc found (0.74)        │
+│  ├── Cosine similarity works                                   │
+│  └── Custom sort + top-k works                                 │
+│                                                                │
+│  What's still missing before production RAG:                   │
+│  ├── Chunking (for precision)                                  │
+│  ├── Persistence (for startup speed)                          │
+│  ├── Vector DB (for scale)                                     │
+│  ├── Context injection into LLM prompt                         │
+│  └── Integration into the agent (as a `search_knowledge` tool) │
+│                                                                │
+│  Next video: chunking + persistence.                           │
+│                                                                │
+└───────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 15. Chunking Documents for RAG | RAG Part 3: Create Chunks (52:50)
+
 summaries advanced ai tutorial transcript in details along with useful code examples and diagrams
 
 
