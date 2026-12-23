@@ -11360,6 +11360,1152 @@ response = client.chat.completions.create(
 
 ## 15. Chunking Documents for RAG | RAG Part 3: Create Chunks (52:50)
 
+## Overview
+
+This video fixes the two major problems identified in Video 14:
+
+1. **Blurry embeddings** — one embedding per document loses precision → **Fix: chunking**
+2. **Re-embedding on every restart** — slow startup → **Fix: persist vector store to disk**
+
+By the end, the RAG pipeline chunks documents by section (one section = one chunk), stores 32 chunks in a JSON vector store, and loads them instantly on subsequent runs.
+
+---
+
+## Chapter 2: Recap of Video 14
+
+### The Problem Setup
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│               VIDEO 14 — NAIVE RAG                           │
+│                                                               │
+│  7 knowledge base files                                       │
+│       │                                                       │
+│       ├── Each file → ONE embedding (768-dim)                 │
+│       │                                                       │
+│       ▼                                                       │
+│  documents = [                                                │
+│    {source: "hiring_process.txt", text: <full file>,          │
+│     vector: [...]},                                           │
+│    {source: "hr_docs.txt",        text: <full file>,          │
+│     vector: [...]},                                           │
+│    ...                                                        │
+│  ]                                                            │
+│                                                               │
+│  Query → embed → cosine similarity → top-k docs               │
+│                                                               │
+│  ❌ Whole file = one vector → blurry                          │
+│  ❌ Whole file sent as context → context window pressure      │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Chapter 3: Why Chunking?
+
+### The Concrete Example
+
+**Query:** *"How many days of leave can I take if I am hospitalized AND what costs are covered?"*
+
+This query hides **two questions**:
+
+| Part | Answer lives in |
+|------|-----------------|
+| "How many days of leave?" | `leave_policy.txt` |
+| "What costs are covered?" | `medical_policy.txt` |
+
+### The Problem With Top-k = 1
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│              THE TOP-K DILEMMA                               │
+│                                                               │
+│  Query embedding vs each document:                            │
+│                                                               │
+│  leave_policy.txt    → score 0.74                            │
+│  medical_policy.txt  → score 0.78  ← highest!                 │
+│                                                               │
+│  If top-k = 1 → only medical_policy.txt sent to LLM          │
+│  → LLM never sees the leave policy → "I don't know how      │
+│    many days of leave" → incomplete answer ❌                │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### The Problem With Top-k = 3
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│              THE OTHER EXTREME                               │
+│                                                               │
+│  If top-k = 3 → full text of 3 files sent as context         │
+│                                                               │
+│  Leave policy:     913 chars                                 │
+│  Medical policy:   542 chars                                 │
+│  Travel expense:   478 chars                                 │
+│  ─────────────────────────                                   │
+│  Total context: ~1,933 chars                                 │
+│                                                               │
+│  For big real files:                                         │
+│  ├── Context window limit (token cap) could be exceeded      │
+│  ├── LLM gets overloaded with irrelevant content             │
+│  └── Risk of hallucination increases                         │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### The Fix: Chunk-Level Retrieval
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    CHUNKING SOLUTION                         │
+│                                                               │
+│  leave_policy.txt (913 chars) — split into chunks:            │
+│  ┌─────────────────────────────────────────────┐             │
+│  │ Chunk 0: "Casual Leave: 12 days..."         │ → emb_0     │
+│  │ Chunk 1: "Earned Leave: 1.5 days/month..."  │ → emb_1     │
+│  │ Chunk 2: "Sick Leave: 10 days..."           │ → emb_2     │
+│  │ Chunk 3: "Maternity: 26 weeks..."           │ → emb_3     │
+│  │ Chunk 4: "Paternity: 15 days..."            │ → emb_4     │
+│  └─────────────────────────────────────────────┘             │
+│                                                               │
+│  medical_policy.txt (542 chars) — split:                      │
+│  ┌─────────────────────────────────────────────┐             │
+│  │ Chunk 0: "Hospitalization coverage:..."     │ → emb_a     │
+│  │ Chunk 1: "Maternity coverage:..."           │ → emb_b     │
+│  │ Chunk 2: "Dental coverage:..."              │ → emb_c     │
+│  └─────────────────────────────────────────────┘             │
+│                                                               │
+│  Query: "Hospitalized + leave days"                           │
+│       │                                                       │
+│       ├── Matches leave_policy chunk 0 (leave days) ✅        │
+│       └── Matches medical_policy chunk 0 (hospitalization) ✅ │
+│                                                               │
+│  Only these two small chunks sent to LLM                      │
+│  → Complete answer, no context overload                        │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Chunk Definition
+
+> **"A chunk is a small piece of a document — focused enough to match a query, but complete enough to be understood on its own."**
+
+---
+
+## Chapter 4: How to Chunk?
+
+### No Universal Standard
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│              CHUNKING STRATEGIES                             │
+│                                                               │
+│  Common size range:                                           │
+│  ├── 512 – 1024 tokens (~200–800 words per chunk)             │
+│  └── No fixed standard — depends on data type + goal          │
+│                                                               │
+│  Approaches:                                                  │
+│  ├── Section-based   ← THIS VIDEO                             │
+│  │   └── One heading+body = one chunk                         │
+│  ├── Recursive chunking                                       │
+│  │   └── Try heading → paragraph → sentence until size fits   │
+│  ├── Overlapping chunks                                       │
+│  │   └── Share boundary content between consecutive chunks    │
+│  └── Fixed-size chunking                                      │
+│      └── Every N characters / tokens                          │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### This Video's Strategy: Section-Based Chunking
+
+Look at `leave_policy.txt` structure:
+
+```
+Leave Policy
+Casual Leave
+Every employee at Zervex Technology gets 12 days of casual leave per year.
+
+Leave Policy
+Earned Leave
+Earned leave accrues at 1.5 days per month...
+
+Leave Policy
+Sick Leave
+Employees get 10 days of sick leave annually...
+```
+
+**Observation:** Headings are followed by **double newlines** (`\n\n`). Splitting on `\n\n` gives clean sections.
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│              THE SPLIT RULE                                  │
+│                                                               │
+│  Split on: \n\n (double newline)                              │
+│                                                               │
+│  input:  "Leave Policy\nCasual Leave\n12 days...\n\n        │
+│           Leave Policy\nEarned Leave\n1.5 days..."           │
+│                                                               │
+│  after split:                                                 │
+│  ["Leave Policy\nCasual Leave\n12 days...",                  │
+│   "Leave Policy\nEarned Leave\n1.5 days...", ...]            │
+│                                                               │
+│  Each list element = one section = one chunk                  │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Recursive Chunking (Mentioned)
+
+Production systems (LangChain, LlamaIndex) often use:
+
+```
+Try heading-level split
+   ↓ still too big?
+Try paragraph-level split
+   ↓ still too big?
+Try sentence-level split
+   ↓ still too big?
+Try character-level split (N chars)
+   ↓ finally fits!
+Return chunk
+```
+
+**Also mentioned:** Overlapping chunks — share boundary text so a query near the boundary matches both.
+
+---
+
+## Chapter 5: Demo — Implementing Chunking
+
+### New File: `code_snippets/chunk_search.py`
+
+This is a modified copy of `doc_search.py` from Video 14. The changes:
+
+| Function | Change |
+|----------|--------|
+| `load_documents()` | Unchanged |
+| `get_embedding()` | Unchanged |
+| `cosine_similarity()` | Unchanged |
+| `add_embeddings()` | Accepts **chunks** instead of documents |
+| `search()` | Searches **chunks** instead of documents |
+| `create_chunks()` | **NEW** — orchestrates chunking |
+| `chunk_document()` | **NEW** — splits one document |
+| `test()` | Prints chunk_id + text |
+| **Main** | Uses `chunks` instead of `documents` |
+
+### Complete Chunking Code
+
+```python
+def create_chunks() -> list:
+    """
+    Load all documents, split each into chunks, return flat chunk list.
+    """
+    documents = load_documents()
+    chunks = []
+    
+    for document in documents:
+        # Each document may yield many chunks
+        document_chunks = chunk_document(document)
+        # Flatten — extend (not append) so chunks become one list
+        chunks.extend(document_chunks)
+    
+    return chunks
+
+
+def chunk_document(document: dict) -> list:
+    """
+    Split a single document (file) into section-based chunks.
+    Splits on double newlines (\n\n) — one section = one chunk.
+    """
+    chunks = []
+    chunk_id = 0
+    
+    # Split the text on double newline
+    for part in document["text"].split("\n\n"):
+        # Remove leading/trailing whitespace
+        part = part.strip()
+        
+        # Skip empty sections
+        if not part:
+            continue
+        
+        # Append a chunk dict
+        chunks.append({
+            "source":   document["source"],
+            "chunk_id": chunk_id,
+            "text":     part
+        })
+        
+        chunk_id += 1
+    
+    return chunks
+```
+
+### Data Structure Evolution
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                  BEFORE vs AFTER CHUNKING                     │
+│                                                               │
+│  VIDEO 14 — documents array                                   │
+│  ┌────────────────────────────────────────────────────────┐  │
+│  │ {source: "leave_policy.txt",                           │  │
+│  │  text:   "<full 913-char file>",                       │  │
+│  │  vector: [0.02, -0.01, ...]}                           │  │
+│  └────────────────────────────────────────────────────────┘  │
+│                                                               │
+│  VIDEO 15 — chunks array                                      │
+│  ┌────────────────────────────────────────────────────────┐  │
+│  │ {source:   "leave_policy.txt",                         │  │
+│  │  chunk_id: 0,                                          │  │
+│  │  text:     "Leave Policy\nCasual Leave\n...",          │  │
+│  │  vector:   [0.01, 0.03, ...]}                          │  │
+│  ├────────────────────────────────────────────────────────┤  │
+│  │ {source:   "leave_policy.txt",                         │  │
+│  │  chunk_id: 1,                                          │  │
+│  │  text:     "Leave Policy\nEarned Leave\n...",          │  │
+│  │  vector:   [0.04, -0.02, ...]}                         │  │
+│  ├────────────────────────────────────────────────────────┤  │
+│  │ ... (32 chunks total)                                  │  │
+│  └────────────────────────────────────────────────────────┘  │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Updated `add_embeddings()`
+
+```python
+def add_embeddings(chunks: list) -> list:
+    """Attach embedding vector to each chunk."""
+    for chunk in chunks:
+        chunk["vector"] = get_embedding(chunk["text"])
+    return chunks
+```
+
+**Only change:** `documents` → `chunks`. Same logic.
+
+### Updated `search()`
+
+```python
+def search(user_query: str, chunks: list, k: int = 3) -> list:
+    """Find top-k chunks most similar to the user query."""
+    query_vector = get_embedding(user_query)
+    
+    results = []
+    for chunk in chunks:
+        score = cosine_similarity(query_vector, chunk["vector"])
+        results.append({
+            "score":    score,
+            "source":   chunk["source"],       # which file
+            "chunk_id": chunk["chunk_id"],     # ← NEW
+            "text":     chunk["text"],
+            "size":     len(chunk["text"])
+        })
+    
+    results.sort(key=lambda r: r["score"], reverse=True)
+    return results[:k]
+```
+
+### Updated `test()` — Show Chunk Text
+
+```python
+def test(user_query: str, chunks: list, k: int = 3):
+    """Print top-k chunk matches."""
+    print(f"User Query: {user_query}\n")
+    results = search(user_query, chunks, k=k)
+    
+    for record in results:
+        print(f"Score:    {record['score']:.2f}")
+        print(f"Source:   {record['source']}")
+        print(f"Chunk ID: {record['chunk_id']}")
+        print(f"Size:     {record['size']} characters")
+        print(f"Text:     {record['text'][:200]}...")   # ← preview
+        print("-" * 60)
+
+
+# ─── Main ───
+if __name__ == "__main__":
+    chunks = create_chunks()
+    chunks = add_embeddings(chunks)
+    
+    print(f"We have embedded {len(chunks)} chunks from our knowledge base.\n")
+    
+    query = "What are the benefits of maternity leave?"
+    test(query, chunks, k=3)
+```
+
+---
+
+## Chapter 6: Demo Output — Chunking Works
+
+### Run
+
+```
+We have embedded 32 chunks from our knowledge base.
+
+User Query: What are the benefits of maternity leave?
+
+Score:    0.76
+Source:   leave_policy.txt
+Chunk ID: 3
+Size:     143 characters
+Text:     "Maternity Leave\nFemale employees are entitled to 26 weeks of paid 
+          maternity leave..."
+----------------------------------------
+Score:    0.71
+Source:   medical_policy.txt
+Chunk ID: 1
+Size:     89 characters
+Text:     "Maternity Coverage\nMedical policy covers maternity-related 
+          costs up to ₹..."
+----------------------------------------
+Score:    0.52
+Source:   leave_policy.txt
+Chunk ID: 1
+Size:     112 characters
+Text:     "Earned Leave\nEarned leave accrues at 1.5 days per month..."
+----------------------------------------
+```
+
+### Analysis
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    CHUNKING RESULTS                          │
+│                                                               │
+│  32 chunks total (from 7 files)                               │
+│                                                               │
+│  Query: "Benefits of maternity leave"                         │
+│                                                               │
+│  Top match:   leave_policy.txt chunk 3 (0.76) ✅              │
+│  └── Exact section on maternity leave benefits                │
+│                                                               │
+│  2nd match:   medical_policy.txt chunk 1 (0.71) ✅            │
+│  └── Medical coverage for maternity                           │
+│                                                               │
+│  3rd match:   leave_policy.txt chunk 1 (0.52) ⚠️              │
+│  └── Earned leave — has "leave" keyword, low relevance        │
+│                                                               │
+│  Results are smaller (89-143 chars vs 913-char full file)    │
+│  → Much better for LLM context                                │
+│  → More relevant (focused on the maternity topic)             │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### The Big Win — Character Count Reduction
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│             CONTEXT SIZE COMPARISON                          │
+│                                                               │
+│  VIDEO 14 (whole files):                                      │
+│  ├── leave_policy.txt    → 913 chars                          │
+│  ├── medical_policy.txt  → 542 chars                          │
+│  ├── travel_expense.txt  → 478 chars                          │
+│  └── Total context: ~1,933 chars                             │
+│                                                               │
+│  VIDEO 15 (chunks only):                                      │
+│  ├── chunk 0 (leave)    → 143 chars                           │
+│  ├── chunk 1 (medical)  →  89 chars                           │
+│  ├── chunk 2 (leave)    → 112 chars                           │
+│  └── Total context: ~344 chars                               │
+│                                                               │
+│  📉 82% reduction in context size!                            │
+│  📉 Zero risk of context window overflow                      │
+│  📉 More signal, less noise for the LLM                       │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Chapter 7: Saving the Vector Store
+
+### Problem 2 — Re-embedding on Every Run
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│            THE RE-EMBEDDING PROBLEM                          │
+│                                                               │
+│  Every time the script runs:                                  │
+│  1. load_documents()    → read 7 files                        │
+│  2. chunk_document()    → split into 32 chunks                │
+│  3. get_embedding() × 32 → 32 API calls to Ollama             │
+│                                                               │
+│  Total: ~10-15 seconds per run                                │
+│                                                               │
+│  If KB has 1,000 files:                                       │
+│  ├── 5,000+ chunks                                            │
+│  ├── 5,000+ API calls                                         │
+│  └── Minutes of wasted startup time                           │
+│                                                               │
+│  The knowledge base doesn't change between runs!              │
+│  Why redo all this work?                                      │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### The Fix — Persist to JSON
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                  PERSISTENCE FLOW                            │
+│                                                               │
+│  First run:                                                    │
+│  1. Check if vector_store.json exists → NO                    │
+│  2. Load documents                                            │
+│  3. Create chunks                                             │
+│  4. Add embeddings (32 API calls)                             │
+│  5. SAVE chunks + embeddings to vector_store.json             │
+│  6. Use in-memory chunks for this session                     │
+│                                                               │
+│  Second run:                                                   │
+│  1. Check if vector_store.json exists → YES                   │
+│  2. LOAD from JSON (instant)                                  │
+│  3. Use loaded chunks directly                                │
+│  4. NO document loading, NO chunking, NO embedding calls      │
+│                                                               │
+│  📉 Startup time: seconds → milliseconds                      │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Add to `.env`
+
+```bash
+# .env
+BASE_URL=http://127.0.0.1:11434/v1
+API_KEY=dummy-key
+MODEL=qwen3:4b
+DEBUG=true
+EMBED_MODEL=nomic-embed-text
+KB_FOLDER=knowledge_base
+VECTOR_STORE_FILE=vector_store.json     # ← NEW (relative to KB folder)
+```
+
+### The Vector Store File
+
+**Location:** `knowledge_base/vector_store.json`
+
+**Structure:**
+
+```json
+[
+  {
+    "source": "hiring_process.txt",
+    "chunk_id": 0,
+    "text": "Hiring Process\nStage 1: Resume Screening\n...",
+    "vector": [0.024, -0.011, 0.083, ...]
+  },
+  {
+    "source": "hiring_process.txt",
+    "chunk_id": 1,
+    "text": "Hiring Process\nStage 2: Technical Interview\n...",
+    "vector": [0.031, 0.014, -0.072, ...]
+  },
+  ...
+  // 32 chunks total
+]
+```
+
+### New Methods
+
+```python
+import json
+
+
+def save_vector_store(chunks: list, file_path: str = None):
+    """Write chunks + embeddings to JSON for persistence."""
+    if file_path is None:
+        file_path = os.path.join(
+            os.getcwd(), KB_FOLDER, os.getenv("VECTOR_STORE_FILE")
+        )
+    
+    with open(file_path, "w", encoding="utf-8") as f:
+        json.dump(chunks, f, indent=4)     # ← indent=4 makes it pretty
+
+
+def load_vector_store(file_path: str = None) -> list:
+    """Load previously saved chunks + embeddings from JSON."""
+    if file_path is None:
+        file_path = os.path.join(
+            os.getcwd(), KB_FOLDER, os.getenv("VECTOR_STORE_FILE")
+        )
+    
+    with open(file_path, "r", encoding="utf-8") as f:
+        return json.load(f)
+```
+
+### Update Main — The Check-First Pattern
+
+```python
+# ─── In main: ───
+chunks = []   # empty list
+
+if os.path.exists(
+    os.path.join(os.getcwd(), KB_FOLDER, os.getenv("VECTOR_STORE_FILE"))
+):
+    # ─── CACHE HIT ───
+    chunks = load_vector_store()
+    print(
+        f"Loaded {len(chunks)} chunks from vector store "
+        f"{KB_FOLDER}/{os.getenv('VECTOR_STORE_FILE')}."
+    )
+else:
+    # ─── CACHE MISS ───
+    chunks = create_chunks()
+    chunks = add_embeddings(chunks)
+    save_vector_store(chunks)
+    print(
+        f"Created and embedded {len(chunks)} chunks, "
+        f"saved to {KB_FOLDER}/{os.getenv('VECTOR_STORE_FILE')}."
+    )
+
+# Query the chunks
+query = "What are the benefits of maternity leave?"
+test(query, chunks, k=3)
+```
+
+### The Full Flow Diagram
+
+```
+┌────────────────────────────────────────────────────────────────────┐
+│                    VECTOR STORE LIFECYCLE                            │
+│                                                                     │
+│  ┌────────────────────────────────────────────────────────────┐    │
+│  │  START SCRIPT                                               │    │
+│  └───────────────────────┬────────────────────────────────────┘    │
+│                          │                                          │
+│                          ▼                                          │
+│          ┌────────────────────────────────────┐                    │
+│          │ vector_store.json EXISTS?          │                    │
+│          └───────────────┬──────────┬─────────┘                    │
+│                       YES│          │NO                            │
+│                          │          │                              │
+│                          ▼          ▼                              │
+│  ┌───────────────────┐  ┌────────────────────────┐                │
+│  │ LOAD JSON         │  │ LOAD DOCUMENTS         │                │
+│  │ chunks = []       │  │ CHUNK DOCUMENTS        │                │
+│  │ (instant)         │  │ ADD EMBEDDINGS         │                │
+│  └────────┬──────────┘  │ SAVE TO JSON           │                │
+│           │             └────────────┬───────────┘                │
+│           │                          │                              │
+│           └──────────────┬───────────┘                              │
+│                          │                                          │
+│                          ▼                                          │
+│                  ┌───────────────────┐                              │
+│                  │  chunks ready     │                              │
+│                  └──────────┬────────┘                              │
+│                             │                                       │
+│                             ▼                                       │
+│                  ┌───────────────────┐                              │
+│                  │  search + test    │                              │
+│                  └───────────────────┘                              │
+│                                                                     │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+### Demo — First Run vs Second Run
+
+**First run:**
+```
+Created and embedded 32 chunks, saved to knowledge_base/vector_store.json.
+
+User Query: What are the benefits of maternity leave?
+...
+```
+
+**Second run:**
+```
+Loaded 32 chunks from vector store knowledge_base/vector_store.json.
+
+User Query: What are the benefits of maternity leave?
+... (same results, instant startup)
+```
+
+---
+
+## Chapter 8: Remaining Limitations
+
+### Limitation 1: Stale Vector Store
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│              STALE VECTOR STORE PROBLEM                      │
+│                                                               │
+│  Scenario:                                                    │
+│  ├── Day 1: knowledge_base files as-is → chunks created       │
+│  ├── Day 5: someone edits leave_policy.txt                    │
+│  └── Day 6: script runs → loads OLD chunks                    │
+│                                                               │
+│  ⚠️  The vector store has outdated content                    │
+│  ⚠️  Newer information never enters the LLM's context         │
+│                                                               │
+│  Fix options:                                                 │
+│  ├── Add a content hash — check if KB changed                 │
+│  ├── File watcher — re-embed when KB files change             │
+│  ├── Version field in vector store                            │
+│  └── Manual delete → force re-embed                           │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Limitation 2: Embedding Model Mismatch
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│              EMBEDDING MODEL MISMATCH                         │
+│                                                               │
+│  Scenario:                                                    │
+│  ├── Day 1: embed all chunks with nomic-embed-text (768-dim)  │
+│  ├── Day 5: switch to mxbai-embed-large (1024-dim)            │
+│  └── Day 6: embed new query with mxbai → 1024-dim             │
+│                                                               │
+│  ⚠️  Query vector: 1024-dim                                   │
+│  ⚠️  Chunk vectors: 768-dim                                   │
+│  ⚠️  Can't compute cosine similarity → error / nonsense       │
+│                                                               │
+│  Even if dims matched:                                        │
+│  └── Different vector space → meaningless similarity scores   │
+│                                                               │
+│  Fix:                                                         │
+│  ├── Store model name in vector_store.json metadata           │
+│  ├── On load: check if current EMBED_MODEL == stored model    │
+│  ├── If mismatch → warn or force re-embed                     │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Suggested Fix (Code Sketch)
+
+```python
+# Save metadata alongside chunks:
+def save_vector_store(chunks: list):
+    payload = {
+        "embedding_model": EMBED_MODEL,        # ← store which model
+        "chunks": chunks
+    }
+    with open(file_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=4)
+
+
+# On load, verify model:
+def load_vector_store():
+    with open(file_path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    
+    stored_model = payload["embedding_model"]
+    if stored_model != EMBED_MODEL:
+        raise ValueError(
+            f"Vector store was built with {stored_model}, "
+            f"but current EMBED_MODEL is {EMBED_MODEL}. "
+            f"Delete vector_store.json to re-embed."
+        )
+    return payload["chunks"]
+```
+
+### Limitation 3: API Error Handling (Noted, Not Fixed)
+
+The instructor begins to note that `get_embedding()` has no `try/except` around the API call — meaning Ollama being down or network issues would crash the script. This was cut off at the transcript end (~50:17).
+
+```python
+# Current — no error handling:
+def get_embedding(text: str) -> list:
+    response = client.embeddings.create(
+        model=EMBED_MODEL,
+        input=text
+    )
+    return response.data[0].embedding
+
+# Better — with error handling:
+def get_embedding(text: str) -> list:
+    try:
+        response = client.embeddings.create(
+            model=EMBED_MODEL,
+            input=text
+        )
+        return response.data[0].embedding
+    except Exception as e:
+        print(f"Embedding failed: {e}")
+        return []   # or raise, or retry
+```
+
+---
+
+## Complete Code (All in One File)
+
+```python
+# ============================================================
+# File: chunk_search.py
+# Purpose: RAG pipeline with chunking + vector store persistence
+# ============================================================
+
+# ─── Standard library ───
+import os
+import json
+
+# ─── Third-party ───
+import numpy as np
+from openai import OpenAI
+from dotenv import load_dotenv
+
+# ─── Load env ───
+load_dotenv()
+
+client = OpenAI(
+    base_url=os.getenv("BASE_URL"),
+    api_key=os.getenv("API_KEY")
+)
+
+EMBED_MODEL      = os.getenv("EMBED_MODEL", "nomic-embed-text")
+KB_FOLDER        = os.getenv("KB_FOLDER", "knowledge_base")
+VECTOR_STORE     = os.getenv("VECTOR_STORE_FILE", "vector_store.json")
+
+
+# ============================================================
+# Helpers
+# ============================================================
+
+def get_embedding(text: str) -> list:
+    """Generate embedding for a single string."""
+    response = client.embeddings.create(
+        model=EMBED_MODEL,
+        input=text
+    )
+    return response.data[0].embedding
+
+
+def cosine_similarity(vec_a, vec_b) -> float:
+    """Compute cosine similarity between two vectors."""
+    dot    = np.dot(vec_a, vec_b)
+    norm_a = np.linalg.norm(vec_a)
+    norm_b = np.linalg.norm(vec_b)
+    return dot / (norm_a * norm_b)
+
+
+# ============================================================
+# Load & chunk
+# ============================================================
+
+def load_documents(folder_path: str = None) -> list:
+    if folder_path is None:
+        folder_path = KB_FOLDER
+    documents = []
+    for name in sorted(os.listdir(folder_path)):
+        if not name.endswith(".txt"):
+            continue
+        file_path = os.path.join(os.getcwd(), folder_path, name)
+        with open(file_path, "r", encoding="utf-8") as f:
+            text = f.read()
+        documents.append({"source": name, "text": text})
+    return documents
+
+
+def chunk_document(document: dict) -> list:
+    """Split one document by \n\n — one section = one chunk."""
+    chunks = []
+    chunk_id = 0
+    for part in document["text"].split("\n\n"):
+        part = part.strip()
+        if not part:
+            continue
+        chunks.append({
+            "source":   document["source"],
+            "chunk_id": chunk_id,
+            "text":     part
+        })
+        chunk_id += 1
+    return chunks
+
+
+def create_chunks() -> list:
+    """Load all documents and flatten their chunks into one list."""
+    documents = load_documents()
+    chunks = []
+    for document in documents:
+        chunks.extend(chunk_document(document))
+    return chunks
+
+
+def add_embeddings(chunks: list) -> list:
+    """Attach embedding vector to each chunk."""
+    for chunk in chunks:
+        chunk["vector"] = get_embedding(chunk["text"])
+    return chunks
+
+
+# ============================================================
+# Persistence
+# ============================================================
+
+def save_vector_store(chunks: list):
+    """Save chunks + embeddings to JSON for persistence."""
+    path = os.path.join(os.getcwd(), KB_FOLDER, VECTOR_STORE)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(chunks, f, indent=4)
+
+
+def load_vector_store() -> list:
+    """Load chunks + embeddings from JSON."""
+    path = os.path.join(os.getcwd(), KB_FOLDER, VECTOR_STORE)
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+# ============================================================
+# Search & test
+# ============================================================
+
+def search(user_query: str, chunks: list, k: int = 3) -> list:
+    query_vector = get_embedding(user_query)
+    results = []
+    for chunk in chunks:
+        score = cosine_similarity(query_vector, chunk["vector"])
+        results.append({
+            "score":    score,
+            "source":   chunk["source"],
+            "chunk_id": chunk["chunk_id"],
+            "text":     chunk["text"],
+            "size":     len(chunk["text"])
+        })
+    results.sort(key=lambda r: r["score"], reverse=True)
+    return results[:k]
+
+
+def test(user_query: str, chunks: list, k: int = 3):
+    print(f"User Query: {user_query}\n")
+    results = search(user_query, chunks, k=k)
+    for record in results:
+        print(f"Score:    {record['score']:.2f}")
+        print(f"Source:   {record['source']}")
+        print(f"Chunk ID: {record['chunk_id']}")
+        print(f"Size:     {record['size']} characters")
+        print(f"Text:     {record['text'][:200]}...")
+        print("-" * 60)
+
+
+# ============================================================
+# Main
+# ============================================================
+
+if __name__ == "__main__":
+    vs_path = os.path.join(os.getcwd(), KB_FOLDER, VECTOR_STORE)
+    
+    if os.path.exists(vs_path):
+        chunks = load_vector_store()
+        print(f"Loaded {len(chunks)} chunks from {KB_FOLDER}/{VECTOR_STORE}.")
+    else:
+        chunks = create_chunks()
+        chunks = add_embeddings(chunks)
+        save_vector_store(chunks)
+        print(f"Created and embedded {len(chunks)} chunks, saved to {VECTOR_STORE}.")
+    
+    query = "What are the benefits of maternity leave?"
+    test(query, chunks, k=3)
+```
+
+---
+
+## Key Takeaways
+
+### 1. Why Chunking is Necessary
+
+| Problem | Detail |
+|---------|--------|
+| **Blurry embeddings** | One vector per full doc loses precision |
+| **Context window pressure** | Sending whole files blows up token count |
+| **Two-topic queries** | Requires two files — top-k=1 misses half the answer |
+| **Hallucination risk** | Too much irrelevant context → LLM guesses |
+
+### 2. Chunking Strategy (this video)
+
+```
+Split on: \n\n (double newline)
+Result:   One heading+body section per chunk
+```
+
+**No universal chunk size.** Common: 512–1024 tokens (~200–800 words). Depends on data + goals.
+
+### 3. Chunk Data Structure
+
+```python
+{
+    "source":   "leave_policy.txt",   # which file
+    "chunk_id": 3,                    # position within that file
+    "text":     "Maternity Leave\n...",   # chunk content
+    "vector":   [0.02, -0.01, ...]    # embedding (768-dim)
+}
+```
+
+### 4. Vector Store Persistence — The Check-First Pattern
+
+```python
+if os.path.exists(vs_path):
+    chunks = load_vector_store()      # instant
+else:
+    chunks = create_chunks()
+    chunks = add_embeddings(chunks)
+    save_vector_store(chunks)         # save for next time
+```
+
+**Result:** second run is milliseconds instead of seconds.
+
+### 5. `json.dump(..., indent=4)` for Readable JSON
+
+```python
+json.dump(chunks, f, indent=4)   # Pretty-printed
+json.dump(chunks, f)             # One line (ugly, default)
+```
+
+### 6. The Two Problems from Video 14 Are Now Fixed
+
+| Problem | Solution |
+|---------|----------|
+| **Blurry single embedding** | Chunking — one embedding per section |
+| **Re-embedding every run** | Persist to `vector_store.json` |
+
+### 7. New Limitations (to Fix Later)
+
+| # | Problem | Suggested Fix |
+|---|---------|---------------|
+| 1 | Vector store goes **stale** when KB changes | Add content hash / file watcher |
+| 2 | **Model mismatch** if `EMBED_MODEL` changes | Store model name in JSON, validate on load |
+| 3 | **No error handling** on embedding API call | Wrap in try/except |
+
+### 8. `chunks.extend()` vs `chunks.append()`
+
+```python
+# ❌ Wrong: adds a LIST as one element
+chunks.append(document_chunks)   # [[c1, c2], [c3, c4]]
+
+# ✅ Right: flattens
+chunks.extend(document_chunks)   # [c1, c2, c3, c4]
+```
+
+### 9. `str.strip()` Removes Whitespace
+
+```python
+"Leave Policy\nCasual Leave\n12 days\n\n".split("\n\n")
+# → ["Leave Policy\nCasual Leave\n12 days", ""]
+
+"  Hello  ".strip()   # → "Hello"
+"           ".strip()   # → ""  → skipped by `if not part:`
+```
+
+### 10. `str.split("\n\n")` on Multi-Section Text
+
+```python
+text = """Section 1
+content 1
+
+Section 2
+content 2"""
+text.split("\n\n")
+# → ["Section 1\ncontent 1", "Section 2\ncontent 2"]
+# Two clean sections — one chunk each
+```
+
+---
+
+## Common Errors & Fixes
+
+| Error | Cause | Fix |
+|-------|-------|-----|
+| `TypeError: can only concatenate list (not "dict")` | Using `chunks.append(list)` | Use `chunks.extend(list)` |
+| Empty chunks in output | Not filtering `.strip()` | Add `if not part: continue` |
+| JSON one big line | Missing `indent` | `json.dump(..., indent=4)` |
+| Model mismatch error on load | `EMBED_MODEL` changed | Store model name in metadata, check on load |
+| Slow startup still | Cache file not being created | Check `VECTOR_STORE_FILE` env var, file permissions |
+| Stale results | `vector_store.json` not deleted | Manually delete to force re-embed |
+| `FileNotFoundError` in `load_vector_store` | First run (no file) | Wrap in `os.path.exists` check |
+| Context window still overflowing | `k` too high with large chunks | Reduce `k` or chunk size |
+
+---
+
+## What's Next (Preview)
+
+The transcript ends around ~50:17 while the instructor begins explaining API error handling. The next likely steps:
+
+1. **Finish error handling** — wrap embedding calls in `try/except`
+2. **Add metadata to vector store** — track `embedding_model` for mismatch detection
+3. **Integrate RAG into the agent** — add `search_knowledge(query)` as a **tool**
+4. **Update system prompt** — instruct the agent to use the knowledge tool
+5. **End-to-end test** — agent receives "What is the maternity policy?" → calls the search tool → answers from chunks
+
+### Preview: The RAG-as-Tool Integration
+
+```python
+# Sketch of likely next-video code:
+
+def search_knowledge(query: str) -> str:
+    """Tool: search the internal knowledge base."""
+    results = search(query, chunks, k=3)
+    return "\n\n---\n\n".join(r["text"] for r in results)
+
+
+# Register as a tool in tools.py:
+tools.append({
+    "type": "function",
+    "function": {
+        "name": "search_knowledge",
+        "description": (
+            "Search the internal company knowledge base for HR policies, "
+            "leave rules, medical coverage, hiring processes, etc."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "The search query"
+                }
+            },
+            "required": ["query"]
+        }
+    }
+})
+
+function_name_to_function["search_knowledge"] = search_knowledge
+```
+
+---
+
+## Final Reflection
+
+```
+┌───────────────────────────────────────────────────────────────┐
+│                                                                │
+│  Video 15 milestones:                                          │
+│  ✅ Chunking implemented (32 chunks from 7 files)              │
+│  ✅ Vector store persisted to JSON                             │
+│  ✅ Second run: instant load (no re-embedding)                 │
+│  ✅ 82% reduction in context size                              │
+│  ✅ Better precision (chunk-level matching)                    │
+│                                                                │
+│  Fixed problems from Video 14:                                 │
+│  ├── Blurry single-embedding-per-document  → chunking ✅        │
+│  └── Re-embedding on every start           → JSON cache ✅      │
+│                                                                │
+│  Remaining problems (for later):                               │
+│  ├── Stale vector store (KB changes unnoticed)                 │
+│  ├── Model mismatch (embed model changed)                      │
+│  ├── No error handling on embedding API                        │
+│  ├── No vector DB (JSON is fine for 32 chunks, not 100K)       │
+│  └── Not yet integrated as a tool in the agent                 │
+│                                                                │
+│  Next big milestone: RAG as a tool the LLM can call.           │
+│  → search_knowledge(query) → chunks → context → answer          │
+│                                                                │
+└───────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 16. Add RAG to Your AI Agent | RAG Part 4: Knowledge Base Tool & Live Demo (51:06)
+
 summaries advanced ai tutorial transcript in details along with useful code examples and diagrams
 
 
