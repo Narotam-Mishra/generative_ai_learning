@@ -13708,6 +13708,1006 @@ The instructor signals two upcoming topics:
 
 ## 17. Using Vector DB in AI Agent | RAG Part 5: ChromaDB (43:46)
 
+## Overview
+
+This video replaces the **hand-rolled `vector_store.json`** (from Videos 14–15) with a **professional vector database — ChromaDB**. You'll learn what vector DBs are, how they differ from our custom solution, and how to integrate ChromaDB with a **custom embedding model** (nomic-embed-text) and **persistent storage**.
+
+**Key win:** No manual cosine similarity loop, no manual sorting, no manual persistence — ChromaDB handles it all.
+
+---
+
+## Chapter 2: Recap of Video 16 — Agentic RAG
+
+### The Working Agentic RAG Flow
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│              VIDEO 16 — AGENTIC RAG                          │
+│                                                               │
+│  User query: "What are maternity benefits at Zervex?"         │
+│       │                                                       │
+│       ▼                                                       │
+│  Agent sends messages + tools to LLM                          │
+│  (tools include search_knowledge_base)                        │
+│       │                                                       │
+│       ▼                                                       │
+│  LLM reasoning: "Company question → call search_knowledge_base"│
+│       │                                                       │
+│       ▼                                                       │
+│  Agent runs rag.py::search(query, k=3)                        │
+│       ├── Embed query                                         │
+│       ├── Compare with 32 chunks (cosine similarity loop)     │
+│       ├── Sort scores                                         │
+│       └── Return top-k with headers                           │
+│       │                                                       │
+│       ▼                                                       │
+│  LLM generates answer WITH citations:                         │
+│  "26 weeks paid leave [leave_policy.txt #3]"                  │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### What Our Custom Solution Did
+
+| Manual Step | Where in Video 15/16 |
+|-------------|----------------------|
+| Load documents | `load_documents()` |
+| Chunk them | `chunk_document()` |
+| Generate embeddings | `get_embedding()` × 32 |
+| **Save to JSON** | `save_vector_store()` |
+| **Load from JSON** | `load_vector_store()` |
+| **Cosine similarity loop** | Inside `search()` |
+| **Manual sort** | `results.sort()` |
+| **Manual top-k slicing** | `results[:k]` |
+
+**"We built this ourselves. But industry uses professional vector databases."**
+
+---
+
+## Chapter 3: Vector DB vs Custom `vector_store.json`
+
+### Comparison Table
+
+| Aspect | Our Custom Solution | Professional Vector DB |
+|--------|--------------------|-----------------------|
+| **Search** | Brute-force: every chunk × cosine similarity | **HNSW index** — fast Approximate Nearest Neighbor |
+| **Scale** | Slow at 1K+ chunks | Millions in milliseconds |
+| **Similarity algorithm** | We write cosine similarity | **Built-in** (L2 / cosine / IP) |
+| **Sorting** | We sort manually | **Built-in** |
+| **Top-k** | Manual slicing | **Built-in** (`n_results=k`) |
+| **Persistence** | JSON file, we manage | **Persistent client** — auto-managed |
+| **Updates** | Delete JSON → rebuild all | **`upsert`** — update existing, insert new |
+| **Embedding model** | We generate manually | **Can auto-generate** OR accept ours |
+| **Scaling** | Poor | Excellent |
+| **Industry use** | Learning/demo | Production |
+
+### What Vector DBs Do That We Did By Hand
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    VECTOR DB RESPONSIBILITIES                │
+│                                                               │
+│  ✅ Store embeddings                                           │
+│  ✅ Provide FAST search (HNSW/ANN, not brute-force)           │
+│  ✅ Compute similarity (L2, cosine, or IP)                    │
+│  ✅ Return top-k results                                      │
+│  ✅ Handle persistence (disk storage)                         │
+│  ✅ Update/delete individual records (upsert)                 │
+│  ✅ Optionally auto-embed text (default model)                │
+│  ✅ Filter by metadata (source, date, tags)                   │
+│  ✅ Work at scale (millions of chunks)                        │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Chapter 5: Existing Vector DB Tools
+
+### The Landscape
+
+| Tool | Developer | Notes |
+|------|-----------|-------|
+| **FAISS** | Meta (Facebook) | Full name: Facebook AI Similarity Search. Very fast. Free/paid variants. |
+| **ChromaDB** | Open source | **Easy setup**, free, local. **← This video's choice** |
+| **Pinecone** | Pinecone | Managed cloud, paid, needs API key |
+| **Qdrant** | Qdrant | Open source, Rust-based, popular |
+| **Milvus** | Zilliz | Enterprise-scale, widely used in production |
+
+### Why ChromaDB Was Chosen
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  ✅ Open source, free                                        │
+│  ✅ Easy install: `pip install chromadb`                      │
+│  ✅ Runs on your laptop (like Ollama)                         │
+│  ✅ Persistent storage built in                              │
+│  ✅ Good for learning & small projects                        │
+│  ✅ Well-documented                                          │
+│  ✅ Simple API: create_collection, add, query                 │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Chapter 6: ChromaDB Basics — The Simple Demo
+
+### Installation
+
+```bash
+pip install chromadb
+```
+
+### Minimal Example
+
+```python
+import chromadb
+
+# ─── 1. Create a client ───
+client = chromadb.Client()
+
+# ─── 2. Create a collection ───
+zervex_collection = client.create_collection(name="zervex_technology")
+
+# ─── 3. Add documents + IDs ───
+zervex_collection.add(
+    ids=["C0", "C1", "C2", "C3"],
+    documents=[
+        "Leave Policy\nMaternity Leave\nMaternity leave is 26 weeks of paid leave for the first two children.",
+        "Medical Policy\nMaternity Coverage\nMedical policy covers maternity-related costs up to ₹75,000.",
+        "Travel Expense\nTravel policies...",
+        "Tech Docs\nDeployment Windows\nProduction deployments are allowed on Tuesday and Thursday between 11 AM and 4 PM."
+    ]
+)
+
+# ─── 4. Query ───
+results = zervex_collection.query(
+    query_texts=["When is production deployment allowed?"],
+    n_results=1
+)
+
+# ─── 5. Extract result ───
+print(results["documents"][0][0])
+```
+
+### Key APIs
+
+| Method | Purpose |
+|--------|---------|
+| `client.create_collection(name="...")` | Create a collection |
+| `collection.add(ids=[...], documents=[...])` | Add documents (auto-embeds) |
+| `collection.query(query_texts=[...], n_results=k)` | Search by text |
+| `collection.query(query_embeddings=[[...]], n_results=k)` | Search by vector |
+
+### What ChromaDB Handles Automatically
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                THE MAGIC — CHROMADB INTERNALS                │
+│                                                               │
+│  What we gave:                                                │
+│  ├── ids = ["C0", "C1", "C2", "C3"]                           │
+│  ├── documents = [<strings>]                                  │
+│  └── n_results = 1                                            │
+│                                                               │
+│  What ChromaDB does silently:                                 │
+│  ├── Chose a default embedding model                          │
+│  ├── Downloaded it (all-MiniLM-L6-v2)                        │
+│  ├── Embed each document                                      │
+│  ├── Store embeddings                                         │
+│  ├── Embed the query                                          │
+│  ├── Compare using L2 (default)                               │
+│  └── Return top-k                                            │
+│                                                               │
+│  → We didn't write any embedding or similarity code!          │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### What ChromaDB Downloads By Default
+
+**First run:**
+```
+Downloading all-MiniLM-L6-v2 model...
+```
+
+- Model: `sentence-transformers/all-MiniLM-L6-v2`
+- Dimension: 384
+- Free, small, fast
+- **Not** cosine — defaults to **L2 (Euclidean distance)**
+
+### Result Structure
+
+```python
+{
+    "ids": [["C3"]],
+    "documents": [["Tech Docs\nDeployment Windows\nProduction deployments are allowed on Tuesday and Thursday between 11 AM and 4 PM."]],
+    "distances": [[0.4523]],
+    "metadatas": [[None]],
+    "embeddings": [[...]]
+}
+```
+
+**Accessing the result:**
+
+```python
+# Full result
+print(results)                          # prints everything
+
+# Just the documents (list of lists)
+print(results["documents"])             # [["Tech Docs..."]]
+
+# Just the first document
+print(results["documents"][0][0])       # "Tech Docs..."
+```
+
+### Result Extraction Flow
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  results structure:                                           │
+│                                                               │
+│  results = {                                                  │
+│    "documents": [                                             │
+│      ["Tech Docs\nDeployment Windows\n..."]                   │
+│       │                                                       │
+│       └── query results as a list of lists                    │
+│           [outer][inner]                                      │
+│    ]                                                          │
+│  }                                                            │
+│                                                               │
+│  results["documents"]       → [["text...", "text...", ...]]   │
+│  results["documents"][0]    → ["text...", "text...", ...]     │
+│  results["documents"][0][0] → "text..."                       │
+│                                                               │
+│  (Nested because ChromaDB supports batch queries —            │
+│   multiple queries return multiple lists)                     │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Chapter 7: Demo — ChromaDB Works
+
+### Complete Test File: `chroma_simple.py`
+
+```python
+import chromadb
+
+# ─── 1. Client + Collection ───
+client = chromadb.Client()
+zervex_collection = client.create_collection(name="zervex_technology")
+
+# ─── 2. Add documents ───
+zervex_collection.add(
+    ids=["C0", "C1", "C2", "C3"],
+    documents=[
+        "Leave Policy\nMaternity Leave\nMaternity leave is 26 weeks of paid leave for the first two children.",
+        "Medical Policy\nMaternity Coverage\nMedical policy covers maternity-related costs up to ₹75,000.",
+        "Travel Expense\nTravel Policy...",
+        "Tech Docs\nDeployment Windows\nProduction deployments are allowed on Tuesday and Thursday between 11 AM and 4 PM."
+    ]
+)
+
+# ─── 3. Query ───
+results = zervex_collection.query(
+    query_texts=["When is production deployment allowed?"],
+    n_results=1
+)
+
+print(results["documents"][0][0])
+```
+
+### Expected Output
+
+```
+Tech Docs
+Deployment Windows
+Production deployments are allowed on Tuesday and Thursday between 11 AM and 4 PM.
+```
+
+### Why This Worked
+
+```
+Query: "When is production deployment allowed?"
+Result: Tech Docs chunk — perfectly matched!
+
+The query shares almost no exact words with the document,
+but ChromaDB's embedding model:
+  ├── Embedded "when is production deployment allowed"
+  ├── Embedded the tech docs chunk
+  ├── Compared both (L2)
+  └── Found the semantic match
+
+✅ Semantic search works out of the box!
+```
+
+---
+
+## Chapter 8: Using Your Own Embedding Model
+
+### Why Use Our Own Model?
+
+The instructor makes **a critical point**:
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  Why override ChromaDB's default embedding model?            │
+│                                                               │
+│  1. Consistency with existing RAG pipeline                    │
+│     └── We already use nomic-embed-text everywhere            │
+│                                                               │
+│  2. Control over the model                                    │
+│     └── Know which model, its dimension, its behavior         │
+│                                                               │
+│  3. Same model for queries and documents (mandatory!)         │
+│     └── We embed both — consistency guaranteed                │
+│                                                               │
+│  4. Avoid auto-downloading models you didn't choose           │
+│                                                               │
+│  5. Reuse existing get_embedding() helper                     │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### How the Swap Works
+
+```
+BEFORE (default):
+  documents → ChromaDB → ChromaDB's embedding model → vectors
+  query     → ChromaDB → ChromaDB's embedding model → vector
+
+AFTER (custom):
+  documents → our get_embedding() → vectors → ChromaDB
+  query     → our get_embedding() → vector  → ChromaDB
+```
+
+### Distance Metrics — Three Options
+
+ChromaDB supports three ways to compare vectors:
+
+| Metric | What It Measures | Range | Default |
+|--------|-----------------|-------|---------|
+| **L2** | Euclidean distance (straight-line) | 0 → ∞ (lower = closer) | ✅ |
+| **Cosine** | Angle between vectors | -1 → 1 (higher = closer) | — |
+| **IP** | Inner product (dot product) | -∞ → ∞ | — |
+
+**We want to use cosine** (matches our existing RAG pipeline behavior).
+
+### HNSW Algorithm — Under the Hood
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    HNSW ALGORITHM                            │
+│                                                               │
+│  Full name: Hierarchical Navigable Small World                │
+│                                                               │
+│  What it does:                                                │
+│  ├── Builds a graph of vectors                                │
+│  ├── Finds Approximate Nearest Neighbor (ANN)                 │
+│  ├── Fast O(log n) search instead of brute-force O(n)         │
+│  └── Used by default in ChromaDB                              │
+│                                                               │
+│  How it finds similar vectors:                                │
+│  ├── Query vector → enter the graph                           │
+│  ├── "Navigate" through nodes to find closest neighbor        │
+│  ├── Approximate but very close to exact                      │
+│  └── Millions of vectors in milliseconds                      │
+│                                                               │
+│  HNSW has a "space" field:                                    │
+│  ├── Default: "l2"                                            │
+│  └── Can override: "cosine", "ip"                             │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Setting Cosine Similarity in ChromaDB
+
+```python
+zervex_collection = client.create_collection(
+    name="zervex_technology",
+    configuration={
+        "hnsw": {"space": "cosine"}     # ← uses cosine instead of L2
+    }
+)
+```
+
+**Result:** ChromaDB's internal HNSW now uses cosine similarity — matches our existing agent's behavior.
+
+### Complete Custom-Embedding Code
+
+```python
+import os
+import chromadb
+from openai import OpenAI
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# ─── 1. Client + embedding model ───
+client = OpenAI(
+    base_url=os.getenv("BASE_URL"),
+    api_key="dummy-key"
+)
+EMBED_MODEL = os.getenv("EMBED_MODEL")     # "nomic-embed-text"
+
+
+def get_embedding(text: str) -> list:
+    """Get embedding from our embedding model."""
+    r = client.embeddings.create(model=EMBED_MODEL, input=text)
+    return r.data[0].embedding
+
+
+# ─── 2. Chroma client + collection with cosine ───
+chroma_client = chromadb.Client()
+
+zervex_collection = chroma_client.create_collection(
+    name="zervex_technology",
+    configuration={
+        "hnsw": {"space": "cosine"}     # use cosine, not L2
+    }
+)
+
+
+# ─── 3. Prepare docs + IDs ───
+chunks = {
+    "C0": "Leave Policy\nMaternity Leave\nMaternity leave is 26 weeks of paid leave for the first two children.",
+    "C1": "Medical Policy\nMaternity Coverage\nMedical policy covers maternity-related costs up to ₹75,000.",
+    "C2": "Travel Expense\nTravel policy...",
+    "C3": "Tech Docs\nDeployment Windows\nProduction deployments are allowed on Tuesday and Thursday between 11 AM and 4 PM."
+}
+
+ids = list(chunks.keys())                  # ["C0", "C1", "C2", "C3"]
+documents = list(chunks.values())          # [text1, text2, text3, text4]
+
+
+# ─── 4. Compute embeddings OURSELVES ───
+embeddings = []
+for doc in documents:
+    embeddings.append(get_embedding(doc))
+
+
+# ─── 5. Add to ChromaDB with embeddings ───
+zervex_collection.add(
+    ids=ids,
+    documents=documents,
+    embeddings=embeddings                # ← we pass our own embeddings
+)
+
+
+# ─── 6. Query with embeddings ───
+query_text = "When is production deployment allowed?"
+query_embedding = get_embedding(query_text)
+
+results = zervex_collection.query(
+    query_embeddings=[query_embedding],  # ← pass embeddings, not text
+    n_results=1
+)
+
+print(results["documents"][0][0])
+```
+
+### Key API Changes
+
+| Step | Default | Custom Embedding |
+|------|---------|------------------|
+| Collection | `create_collection(name=...)` | `create_collection(name=..., configuration={...})` |
+| Add | `add(ids=..., documents=...)` | `add(ids=..., documents=..., embeddings=...)` |
+| Query | `query(query_texts=[...])` | `query(query_embeddings=[...])` |
+
+**Only two extra steps:**
+1. Pass `embeddings=` to `add()`
+2. Pass `query_embeddings=` to `query()` (instead of `query_texts=`)
+
+---
+
+## Chapter 10–11: Making ChromaDB Persistent
+
+### The Re-embedding Problem Returns
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│              EVERY RUN RE-EMBEDS EVERYTHING                  │
+│                                                               │
+│  Current code:                                                │
+│  Every time the script runs:                                  │
+│  ├── Embed all 4 chunks (4 API calls)                         │
+│  ├── Store in Chroma                                          │
+│  └── Query                                                    │
+│                                                               │
+│  Run again:                                                   │
+│  └── 4 MORE embedding calls (wasted)                          │
+│                                                               │
+│  With 1,000 chunks: 1,000 API calls every startup             │
+│  → Slow, expensive                                            │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### The Fix — Persistent Client + Upsert
+
+**Three minimal changes:**
+
+| Change | Before | After |
+|--------|--------|-------|
+| **Client** | `chromadb.Client()` (in-memory) | `chromadb.PersistentClient(path=...)` (disk) |
+| **Collection** | `create_collection()` (fails if exists) | `get_or_create_collection()` (idempotent) |
+| **Add** | `add()` (fails if IDs exist) | `upsert()` (update existing, insert new) |
+
+### The Persistent Code
+
+```python
+# ─── 1. Persistent client (data survives restart) ───
+chroma_client = chromadb.PersistentClient(
+    path="chroma_db_storage"     # folder where embeddings are saved
+)
+
+# ─── 2. get_or_create — no error if collection exists ───
+zervex_collection = chroma_client.get_or_create_collection(
+    name="zervex_technology",
+    configuration={
+        "hnsw": {"space": "cosine"}
+    }
+)
+
+# ─── 3. upsert — update if exists, insert if not ───
+zervex_collection.upsert(
+    ids=ids,
+    documents=documents,
+    embeddings=embeddings
+)
+```
+
+### `upsert` Semantics
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                        UPSERT                                 │
+│                                                               │
+│  For each (id, doc, embedding) in the batch:                  │
+│                                                               │
+│  ┌──────────────────┐                                         │
+│  │ Does `id` exist? │                                         │
+│  └────────┬─────────┘                                         │
+│       ┌───┴───┐                                               │
+│      YES      NO                                              │
+│       │        │                                              │
+│       ▼        ▼                                              │
+│   UPDATE    INSERT                                            │
+│   content   new record                                        │
+│                                                               │
+│  Scenario:                                                    │
+│  ├── Day 1: C0, C1, C2, C3 added                              │
+│  ├── Day 5: edit C0 text → upsert → C0 UPDATED                │
+│  ├── Day 5: add C4 → upsert → C4 INSERTED                     │
+│  └── Day 5: C1, C2, C3 unchanged → upsert → no-op (fast)      │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Directory Structure After First Persistent Run
+
+```
+project/
+├── chroma_simple.py
+├── chroma_db_storage/              ← NEW folder (auto-created)
+│   └── <UUID>/
+│       ├── data_level0.bin         ← binary storage
+│       ├── header.bin              ← metadata
+│       ├── length.bin              ← index info
+│       └── ...
+```
+
+**The path** is relative to the current working directory (where you run the script).
+
+### Demo — Persistent ChromaDB Works
+
+**First run:**
+```
+# Embeds all 4 chunks (4 API calls)
+# Stores in chroma_db_storage/
+# Query returns correct result
+```
+
+**Second run:**
+```
+# Loads existing collection from chroma_db_storage/
+# `upsert` detects existing IDs → no-op for unchanged, update if changed
+# Only the QUERY gets embedded (1 API call)
+# Faster startup
+```
+
+**Note:** The instructor notes that this version still calls `get_embedding()` for every chunk every run — an optimization opportunity. A production implementation would check if IDs already exist and skip re-embedding.
+
+### Optimization Idea (Mentioned)
+
+```python
+# Smarter version — only embed NEW or CHANGED chunks
+existing_ids = set(zervex_collection.get()["ids"])    # fetch existing IDs
+
+chunks_to_add = []
+for chunk_id, doc in chunks.items():
+    if chunk_id not in existing_ids:
+        chunks_to_add.append((chunk_id, doc))
+    # (or: check content hash to detect edits)
+
+if chunks_to_add:
+    # ... embed + upsert only the new ones
+```
+
+The instructor notes this is an improvement but not strictly needed for the demo.
+
+---
+
+## Chapter 12: Benefits of Vector DBs
+
+### Summary of Wins
+
+| Benefit | Impact |
+|---------|--------|
+| **Fast ANN search (HNSW)** | Millions of chunks in milliseconds |
+| **No manual cosine similarity loop** | Cleaner code, fewer bugs |
+| **No manual sorting** | `n_results` handles it |
+| **Persistent storage** | Survives restart, no re-embedding |
+| **Upsert** | Update/edit records in place |
+| **Metadata support** | Filter by source, date, etc. |
+| **Built-in top-k** | `n_results=k` |
+| **Auto-embed option** | Default model handles everything |
+| **Custom embed option** | Override with nomic-embed-text |
+| **Similarity algorithm choice** | L2 / cosine / IP |
+| **Standard industry tool** | Knowledge transfers across jobs |
+
+### The Code Simplification
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  WHAT WE REMOVED FROM rag.py (compared to our custom code)   │
+│                                                               │
+│  ❌ cosine_similarity() — no manual similarity computation    │
+│  ❌ 32-chunk for-loop — no manual iteration                   │
+│  ❌ results.append(...) — no manual result collection         │
+│  ❌ results.sort(key=lambda...) — no manual sorting           │
+│  ❌ results[:k] — no manual top-k slicing                     │
+│  ❌ save_vector_store() — no manual JSON persistence          │
+│  ❌ load_vector_store() — no manual JSON load                 │
+│                                                               │
+│  ADDED (ChromaDB replacements):                               │
+│  ✅ PersistentClient(path=...)                                │
+│  ✅ get_or_create_collection(name=..., configuration=...)     │
+│  ✅ collection.upsert(ids=, documents=, embeddings=)          │
+│  ✅ collection.query(query_embeddings=, n_results=k)          │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Integration With Existing Agent
+
+**What changes in `rag.py`:**
+
+```python
+# Before (custom):
+def search(query, k=3):
+    qvec = get_embedding(query)
+    results = []
+    for chunk in CHUNKS:
+        score = cosine_similarity(qvec, chunk["vector"])
+        results.append({...})
+    results.sort(key=lambda r: r["score"], reverse=True)
+    return results[:k]
+
+
+# After (ChromaDB):
+def search(query, k=3):
+    qvec = get_embedding(query)
+    results = zervex_collection.query(
+        query_embeddings=[qvec],
+        n_results=k
+    )
+    return results["documents"][0]    # list of chunk texts
+```
+
+**What stays the same:**
+
+- `simple_ai_assistant.py` — **unchanged**
+- `tools.py` — `search_knowledge_base()` calls the same `search()`
+- System prompt — same instructions
+- The agent's chained tool calling — same
+
+**This is the payoff of modularization.**
+
+---
+
+## Complete Final Code
+
+### `.env`
+
+```bash
+BASE_URL=http://127.0.0.1:11434/v1
+API_KEY=dummy-key
+MODEL=qwen3:4b
+DEBUG=true
+EMBED_MODEL=nomic-embed-text
+KB_FOLDER=knowledge_base
+VECTOR_STORE_FILE=vector_store.json
+```
+
+### `chroma_simple.py` (Full Demo with Persistence + Custom Embeddings)
+
+```python
+# ─── Standard library ───
+import os
+
+# ─── Third-party ───
+import chromadb
+from openai import OpenAI
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# ─── OpenAI-compatible client (Ollama) ───
+client = OpenAI(
+    base_url=os.getenv("BASE_URL"),
+    api_key="dummy-key"
+)
+
+EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
+
+
+def get_embedding(text: str) -> list:
+    """Generate embedding via our embedding model."""
+    r = client.embeddings.create(model=EMBED_MODEL, input=text)
+    return r.data[0].embedding
+
+
+# ─── ChromaDB persistent client ───
+chroma_client = chromadb.PersistentClient(path="chroma_db_storage")
+
+# ─── Collection with cosine similarity ───
+zervex_collection = chroma_client.get_or_create_collection(
+    name="zervex_technology",
+    configuration={
+        "hnsw": {"space": "cosine"}
+    }
+)
+
+
+# ─── Sample chunks ───
+chunks = {
+    "C0": "Leave Policy\nMaternity Leave\nMaternity leave is 26 weeks of paid leave for the first two children.",
+    "C1": "Medical Policy\nMaternity Coverage\nMedical policy covers maternity-related costs up to ₹75,000.",
+    "C2": "Travel Expense\nTravel policy...",
+    "C3": "Tech Docs\nDeployment Windows\nProduction deployments are allowed on Tuesday and Thursday between 11 AM and 4 PM."
+}
+
+ids = list(chunks.keys())
+documents = list(chunks.values())
+embeddings = [get_embedding(doc) for doc in documents]
+
+
+# ─── Upsert to ChromaDB ───
+zervex_collection.upsert(
+    ids=ids,
+    documents=documents,
+    embeddings=embeddings
+)
+
+
+# ─── Query ───
+query_text = "When is production deployment allowed?"
+query_embedding = get_embedding(query_text)
+
+results = zervex_collection.query(
+    query_embeddings=[query_embedding],
+    n_results=1
+)
+
+print(results["documents"][0][0])
+```
+
+### Expected Output
+
+```
+Tech Docs
+Deployment Windows
+Production deployments are allowed on Tuesday and Thursday between 11 AM and 4 PM.
+```
+
+---
+
+## Key Takeaways
+
+### 1. Vector DBs Replace Manual Logic
+
+| We did manually | ChromaDB does it |
+|-----------------|------------------|
+| Cosine similarity loop | Internal HNSW |
+| Sort by score | Built-in |
+| Slice top-k | `n_results=k` |
+| Save/load JSON | Persistent client |
+| Update existing records | `upsert` |
+
+### 2. ChromaDB's Two Modes
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  In-memory (default):                                        │
+│  └── chromadb.Client()                                       │
+│      └── Lost on restart                                     │
+│                                                               │
+│  Persistent:                                                 │
+│  └── chromadb.PersistentClient(path="...")                   │
+│      └── Survives restart                                    │
+│      └── Data stored in a folder                             │
+│                                                               │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### 3. Three Distance Metrics
+
+| Metric | Default? | Best for |
+|--------|----------|----------|
+| `l2` | ✅ | General use |
+| `cosine` | | Text embeddings (our case) |
+| `ip` | | Normalized vectors |
+
+### 4. HNSW = Fast ANN Search
+
+- **H**ierarchical **N**avigable **S**mall **W**orld
+- Graph-based algorithm
+- Finds **Approximate Nearest Neighbor (ANN)**
+- `O(log n)` instead of `O(n)` brute force
+- **`space` field** controls the metric
+
+### 5. The `space: cosine` Override
+
+```python
+configuration={"hnsw": {"space": "cosine"}}
+```
+
+**Without it:** L2 (Euclidean distance)
+**With it:** Cosine similarity — matches our RAG pipeline
+
+### 6. Custom Embedding — 2 Steps
+
+```python
+# 1. Add with embeddings
+collection.add(ids=[...], documents=[...], embeddings=[...])
+
+# 2. Query with embeddings
+collection.query(query_embeddings=[...], n_results=k)
+```
+
+**Alternative:** Let ChromaDB embed for you (default) — pass only `documents` and `query_texts`.
+
+### 7. Persistence = Three Changes
+
+| Before | After |
+|--------|-------|
+| `chromadb.Client()` | `chromadb.PersistentClient(path=...)` |
+| `create_collection()` | `get_or_create_collection()` |
+| `add()` | `upsert()` |
+
+### 8. `upsert` Handles Updates
+
+- **Existing ID** → **UPDATE** content
+- **New ID** → **INSERT** as new record
+
+Ideal for incremental updates to a knowledge base.
+
+### 9. What's Still Not Optimized (Noted by Instructor)
+
+The current code re-embeds all chunks on every run. A real optimization would check if IDs exist first and skip unchanged chunks.
+
+### 10. The Final Integration
+
+```
+rag.py:
+  ├── Old: hand-rolled cosine similarity loop + JSON persistence
+  ├── New: ChromaDB queries — same interface (`search(query, k)`)
+  └── The rest of the agent needs ZERO changes
+```
+
+---
+
+## Common Errors & Fixes
+
+| Error | Cause | Fix |
+|-------|-------|-----|
+| `ModuleNotFoundError: chromadb` | Not installed | `pip install chromadb` |
+| `ValueError: Collection already exists` | `create_collection` on existing | Use `get_or_create_collection` |
+| `ValueError: Duplicate ID` | `add` on existing IDs | Use `upsert` |
+| `ValueError: Please provide either embeddings or documents` | Missing input | Pass either `documents=` or `embeddings=` |
+| Dimension mismatch error | Query dim ≠ stored dim | Same embedding model for both |
+| L2 search returns "wrong" result | Not using cosine | Add `configuration={"hnsw": {"space": "cosine"}}` |
+| Data lost on restart | Using `Client()` | Switch to `PersistentClient(path=...)` |
+| Slow startup | Re-embedding all chunks | Check existing IDs before embedding |
+| Default model downloaded silently | No embeddings passed | Pass `embeddings=` to use yours |
+
+---
+
+## What's Next (Preview)
+
+The instructor ends with an invitation:
+
+> *"Feel free to play with it around our simple_ai_assistant.py. You can integrate this into your agent and use it. Just play around with it — jitna play karoge utna learn karoge."*
+
+### Integration Preview for `rag.py`
+
+```python
+# Sketch of next-step integration:
+
+import chromadb
+import os
+
+chroma_client = chromadb.PersistentClient(path="chroma_db_storage")
+collection = chroma_client.get_or_create_collection(
+    name="zervex_technology",
+    configuration={"hnsw": {"space": "cosine"}}
+)
+
+def search(query: str, k: int = 3) -> list:
+    """Same interface — but uses ChromaDB internally."""
+    qvec = get_embedding(query)
+    result = collection.query(
+        query_embeddings=[qvec],
+        n_results=k
+    )
+    return result["documents"][0]   # list of chunk texts
+```
+
+**`simple_ai_assistant.py` remains unchanged** — the beauty of good abstraction.
+
+### Potential Future Topics
+
+- **Metadata filtering** — filter by `source == "leave_policy.txt"`
+- **Hybrid search** — combine vector + keyword (BM25)
+- **Re-ranking** — cross-encoder for better top-k
+- **Multi-collection** — different KBs per company/user
+- **Production vector DBs** — Pinecone, Milvus, Weaviate for scale
+- **Embedding cache** — hash-based dedup before embedding
+
+---
+
+## Final Reflection
+
+```
+┌───────────────────────────────────────────────────────────────┐
+│                                                               │
+│  Video 17 achievement:                                        │
+│  └── Replaced hand-rolled vector store with ChromaDB          │
+│                                                               │
+│  What we gained:                                              │
+│  ├── Fast ANN search (HNSW)                                   │
+│  ├── Persistent storage (survives restart)                    │
+│  ├── Upsert (incremental updates)                             │
+│  ├── Custom embedding model support                           │
+│  ├── Cosine similarity option                                 │
+│  └── Cleaner code (fewer manual steps)                        │
+│                                                               │
+│  What we didn't change:                                       │
+│  ├── simple_ai_assistant.py — unchanged                       │
+│  ├── tools.py — unchanged (same search tool)                 │
+│  └── System prompt — unchanged                               │
+│                                                               │
+│  This is how industry works. Use a vector DB, not a JSON.     │
+│  You now know:                                                │
+│  ├── Why vector DBs exist                                     │
+│  ├── What tools are available                                 │
+│  ├── How to use ChromaDB                                      │
+│  ├── How to configure it                                      │
+│  └── How to integrate with an agent                           │
+│                                                               │
+│  Ready for production-grade RAG.                              │
+│                                                               │
+└───────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 18. Persistent Chat Memory for Your AI Agent (1:25:32)
+
 summaries advanced ai tutorial transcript in details along with useful code examples and diagrams
 
 
